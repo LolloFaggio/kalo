@@ -1,0 +1,456 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import {
+  parseHealthNumber,
+  parseHealthSyncParams,
+} from '../lib/healthParser';
+import {
+  calculateBMR,
+  calculateDaySummary,
+  calculateFoodNutrition,
+  calculateWeeklySummary,
+  estimateStepMetrics,
+} from '../lib/calorieEngine';
+import {
+  analyzeIngredientsFodmap,
+  evaluateFodmapProfile,
+  evaluateMealFodmap,
+  FODMAP_SUBGROUPS,
+  scaleFodmapProfile,
+} from '../lib/fodmapEngine';
+import { ITALIAN_FOODS, searchItalianFoods } from '../data/italianFoods';
+import {
+  computeScaledRecipe,
+  VEGETARIAN_RECIPES,
+} from '../data/vegetarianRecipes';
+import { SPINTA_MESSAGES_POOL } from '../data/dailySpinte';
+import {
+  createDefaultStoreData,
+  exportBackupJson,
+  loadActiveStore,
+  loadRealStoreData,
+  parseImportedBackupJson,
+   sanitizeStoreData,
+  saveGeminiApiKey,
+  saveRealStoreData,
+  setDemoMode,
+  STORAGE_KEY,
+} from '../lib/storage';
+import type { LoggedFoodEntry, UserProfile } from '../types/kalo';
+
+describe('1. parseHealthNumber & URL Health Sync Parser', () => {
+  it('parses Italian thousands dots, decimal commas, non-breaking spaces, and units cleanly', () => {
+    expect(parseHealthNumber('7.420')).toBe(7420);
+    expect(parseHealthNumber('7420')).toBe(7420);
+    expect(parseHealthNumber('12.350 passi')).toBe(12350);
+    expect(parseHealthNumber('1.234.567')).toBe(1234567);
+    expect(parseHealthNumber('5,42')).toBe(5.42);
+    expect(parseHealthNumber('5,4 km')).toBe(5.4);
+    expect(parseHealthNumber('312 kcal')).toBe(312);
+    expect(parseHealthNumber('312,5 kcal')).toBe(312.5);
+    expect(parseHealthNumber('1.240,75 kcal')).toBe(1240.75);
+    expect(parseHealthNumber('0,75 km')).toBe(0.75);
+    expect(parseHealthNumber('0.750')).toBe(0.75);
+    expect(parseHealthNumber('8\u00A0420 passi')).toBe(8420);
+    expect(parseHealthNumber('0')).toBe(0);
+  });
+
+  it('rejects empty, negative, or invalid inputs without ever producing NaN or negative values', () => {
+    const dirtyInputs: unknown[] = [
+      '',
+      '   ',
+      '-10',
+      '−15,4 km',
+      '-0.5',
+      'abc',
+      'kcal',
+      '12abc34',
+      null,
+      undefined,
+      NaN,
+      -42,
+      Infinity,
+    ];
+
+    for (const input of dirtyInputs) {
+      const result = parseHealthNumber(input);
+      expect(result).toBeNull();
+    }
+  });
+
+  it('extracts URL health sync parameters accurately', () => {
+    const parsed = parseHealthSyncParams(
+      '?steps=7.420&km=5,42&kcal=285,4&date=2026-12-30',
+      '2026-12-01'
+    );
+    expect(parsed).toEqual({
+      date: '2026-12-30',
+      steps: 7420,
+      km: 5.42,
+      activeKcal: 285,
+    });
+
+    expect(parseHealthSyncParams('?steps=abc', '2026-12-30')).toBeNull();
+    expect(parseHealthSyncParams('?steps=-500', '2026-12-30')).toBeNull();
+  });
+});
+
+describe('2. calorieEngine (Mifflin-St Jeor, Steps, Dynamic Budget, Weekly Summary)', () => {
+  const maleProfile: UserProfile = {
+    sex: 'male',
+    age: 30,
+    weightKg: 75,
+    heightCm: 180,
+    dietPreference: 'vegetarian',
+    lowFodmapMode: true,
+    activityLevel: 'sedentary',
+    goalPreset: 'mild_deficit',
+    customBudgetKcal: 2000,
+    stepsGoal: 8000,
+    weeklyFreeDays: 1,
+    includeStepCaloriesInBudget: true,
+    onboarded: true,
+  };
+
+  const femaleProfile: UserProfile = {
+    ...maleProfile,
+    sex: 'female',
+    age: 32,
+    weightKg: 62,
+    heightCm: 166,
+  };
+
+  it('computes exact Mifflin-St Jeor BMR for men and women', () => {
+    // Male: 10*75 + 6.25*180 - 5*30 + 5 = 750 + 1125 - 150 + 5 = 1730
+    expect(calculateBMR(maleProfile)).toBe(1730);
+    // Female: 10*62 + 6.25*166 - 5*32 - 161 = 620 + 1037.5 - 160 - 161 = 1336.5 -> 1337
+    expect(calculateBMR(femaleProfile)).toBe(1337);
+  });
+
+  it('estimates stride distance (km) and active kcal from steps accurately', () => {
+    // km = 180 * 0.414 / 100000 * 10000 = 7.452 -> 7.45 km
+    // activeKcal = round(0.57 * 75 * 7.452) = round(318.573) = 319 kcal
+    const est = estimateStepMetrics(10000, 180, 75);
+    expect(est.steps).toBe(10000);
+    expect(est.km).toBe(7.45);
+    expect(est.activeKcal).toBe(319);
+  });
+
+  it('calculates daily budget dynamically with and without step calories and honors Apple Health badge', () => {
+    const dayWithHealthSteps = {
+      date: '2026-12-30',
+      entries: [
+        {
+          id: 'e1',
+          meal: 'pranzo' as const,
+          name: 'Risotto allo zafferano',
+          kcal: 550,
+          protein: 14,
+          carbs: 88,
+          fat: 14,
+          createdAt: '2026-12-30T12:30:00Z',
+        },
+      ],
+      stepRecord: {
+        steps: 8000,
+        km: 5.8,
+        activeKcal: 260,
+        source: 'health' as const,
+      },
+      waterGlasses: 6,
+    };
+
+    const summaryWithSteps = calculateDaySummary(dayWithHealthSteps, maleProfile);
+    // BaseBurn = Math.round(1730 * 1.15) = 1989
+    // mild_deficit (-300) => baseTarget = 1689
+    // includeStepCaloriesInBudget = true => dailyBudget = 1689 + 260 = 1949
+    expect(summaryWithSteps.stepBadge).toBe('da Salute');
+    expect(summaryWithSteps.tdee).toBe(1989 + 260);
+    expect(summaryWithSteps.dailyBudget).toBe(1949);
+    expect(summaryWithSteps.remainingKcal).toBe(1949 - 550);
+    expect(summaryWithSteps.netEnergyBalance).toBe(550 - 2249);
+
+    const summaryWithoutSteps = calculateDaySummary(dayWithHealthSteps, {
+      ...maleProfile,
+      includeStepCaloriesInBudget: false,
+    });
+    expect(summaryWithoutSteps.dailyBudget).toBe(1689);
+    expect(summaryWithoutSteps.tdee).toBe(2249);
+
+    // Manual steps use "stimate" badge
+    const summaryManual = calculateDaySummary(
+      {
+        ...dayWithHealthSteps,
+        stepRecord: { steps: 10000, source: 'manual' },
+      },
+      maleProfile
+    );
+    expect(summaryManual.stepBadge).toBe('stimate');
+    expect(summaryManual.stepKcal).toBe(319);
+  });
+
+  it('computes 7-day weekly anti-guilt summary and lifts deficit on Giorno Libero', () => {
+    const weekKeys = [
+      '2026-12-21',
+      '2026-12-22',
+      '2026-12-23',
+      '2026-12-24',
+      '2026-12-25',
+      '2026-12-26',
+      '2026-12-27',
+    ];
+    const daysMap = {
+      '2026-12-27': {
+        date: '2026-12-27',
+        isFreeDay: true,
+        waterGlasses: 8,
+        entries: [
+          {
+            id: 'pizza-1',
+            meal: 'cena' as const,
+            name: 'Pizza',
+            kcal: 950,
+            protein: 32,
+            carbs: 110,
+            fat: 28,
+            createdAt: '2026-12-27T20:00:00Z',
+          },
+        ],
+      },
+    };
+    const weekly = calculateWeeklySummary(weekKeys, daysMap, maleProfile);
+    expect(weekly.days).toHaveLength(7);
+    expect(weekly.freeDaysUsed).toBe(1);
+    // Free day gets maintenance baseBurn (1989) instead of deficit (1689)
+    expect(weekly.days[6].dailyBudget).toBe(1989);
+    expect(weekly.days[0].dailyBudget).toBe(1689);
+    expect(weekly.weeklyBudget).toBe(1689 * 6 + 1989);
+  });
+});
+
+describe('3. fodmapEngine (6 Subgroups Gram Scaling, Meal Stacking, Ingredient Scanner)', () => {
+  it('scales FODMAP load proportionally to grams across the 6 subgroups', () => {
+    const almondFood = ITALIAN_FOODS.find((f) => f.id === 'mandorle')!;
+    expect(almondFood).toBeDefined();
+
+    // 12g almonds (10 almonds): GOS = 0.48 -> Low (< 0.70)
+    const at12g = calculateFoodNutrition(almondFood, 'grams', 12);
+    expect(evaluateFodmapProfile(at12g.fodmap).level).toBe('low');
+
+    // 20g almonds: GOS = 0.80 -> Moderate (0.70..0.99)
+    const at20g = calculateFoodNutrition(almondFood, 'grams', 20);
+    expect(evaluateFodmapProfile(at20g.fodmap).level).toBe('moderate');
+
+    // 30g almonds: GOS = 1.20 -> High (>= 1.0)
+    const at30g = calculateFoodNutrition(almondFood, 'grams', 30);
+    expect(evaluateFodmapProfile(at30g.fodmap).level).toBe('high');
+  });
+
+  it('detects FODMAP Stacking when two individually green items exceed 1.0 in the same meal', () => {
+    const chickpeas = ITALIAN_FOODS.find(
+      (f) => f.id === 'ceci-scatola-sciacquati'
+    )!;
+    const almonds = ITALIAN_FOODS.find((f) => f.id === 'mandorle')!;
+
+    // 42g rinsed chickpeas -> GOS ~ 0.596 (Green / Low)
+    const cNut = calculateFoodNutrition(chickpeas, 'grams', 42);
+    expect(evaluateFodmapProfile(cNut.fodmap).level).toBe('low');
+
+    // 13g almonds -> GOS = 0.52 (Green / Low)
+    const aNut = calculateFoodNutrition(almonds, 'grams', 13);
+    expect(evaluateFodmapProfile(aNut.fodmap).level).toBe('low');
+
+    const mealEntries: LoggedFoodEntry[] = [
+      {
+        id: 'item-1',
+        meal: 'pranzo',
+        name: chickpeas.name,
+        grams: 42,
+        kcal: cNut.kcal,
+        protein: cNut.protein,
+        carbs: cNut.carbs,
+        fat: cNut.fat,
+        fodmap: cNut.fodmap,
+        createdAt: '2026-12-30T13:00:00Z',
+      },
+      {
+        id: 'item-2',
+        meal: 'pranzo',
+        name: almonds.name,
+        grams: 13,
+        kcal: aNut.kcal,
+        protein: aNut.protein,
+        carbs: aNut.carbs,
+        fat: aNut.fat,
+        fodmap: aNut.fodmap,
+        createdAt: '2026-12-30T13:05:00Z',
+      },
+    ];
+
+    const report = evaluateMealFodmap(mealEntries);
+    expect(report.hasStacking).toBe(true);
+    expect(report.evaluation.level).toBe('high');
+    expect(report.stackingAlerts).toHaveLength(1);
+    expect(report.stackingAlerts[0].subgroup).toBe('gos');
+    expect(report.stackingAlerts[0].isPureStacking).toBe(true);
+    expect(report.stackingAlerts[0].contributors).toHaveLength(2);
+  });
+
+  it('analyzes Italian packaged ingredient lists including hidden triggers and safe exceptions', () => {
+    // Hidden triggers: inulin, onion powder, wheat, sorbitol
+    const highBar = analyzeIngredientsFodmap(
+      'Farina di frumento, fiocchi di avena, inulina da radice di cicoria, edulcorante: sorbitolo (E420), cipolla disidratata, miele.'
+    );
+    expect(highBar.level).toBe('high');
+    expect(highBar.subgroups).toContain('fructans');
+    expect(highBar.subgroups).toContain('sorbitol');
+    expect(highBar.subgroups).toContain('fructose');
+
+    // Safe exception 1: Lactose-free dairy
+    const delactosedYogurt = analyzeIngredientsFodmap(
+      'Latte intero pastorizzato senza lattosio (<0,01% lattosio), fermenti lattici vivi.',
+      'Yogurt Bianco Senza Lattosio'
+    );
+    expect(delactosedYogurt.level).toBe('low');
+    expect(delactosedYogurt.subgroups).not.toContain('lactose');
+
+    // Safe exception 2: Garlic-infused olive oil & cocoa butter
+    const safeSnack = analyzeIngredientsFodmap(
+      'Riso integrale, olio extravergine di oliva aromatizzato all’aglio, sale marino, burro di cacao.'
+    );
+    expect(safeSnack.level).toBe('low');
+    expect(safeSnack.triggers).toHaveLength(0);
+  });
+});
+
+describe('4. Offline Fresh Food DB (150+) & Vegetarian Recipes (30+ / 20+ Low-FODMAP) Integrity', () => {
+  it('contains at least 150 fresh Italian foods with valid numbers, unique IDs, and zero NaN', () => {
+    expect(ITALIAN_FOODS.length).toBeGreaterThanOrEqual(150);
+
+    const ids = new Set<string>();
+    for (const food of ITALIAN_FOODS) {
+      expect(ids.has(food.id)).toBe(false);
+      ids.add(food.id);
+
+      expect(food.name.length).toBeGreaterThan(1);
+      expect(Number.isFinite(food.kcalPer100g)).toBe(true);
+      expect(food.kcalPer100g).toBeGreaterThanOrEqual(0);
+      expect(Number.isFinite(food.proteinPer100g)).toBe(true);
+      expect(Number.isFinite(food.carbsPer100g)).toBe(true);
+      expect(Number.isFinite(food.fatPer100g)).toBe(true);
+      expect(food.portionGrams).toBeGreaterThan(0);
+
+      const calc = calculateFoodNutrition(food, 'portions', 1);
+      expect(Number.isNaN(calc.kcal)).toBe(false);
+      expect(calc.grams).toBe(food.portionGrams);
+
+      for (const sg of FODMAP_SUBGROUPS) {
+        const val = food.fodmapPer100g[sg];
+        expect(Number.isFinite(val)).toBe(true);
+        expect(val).toBeGreaterThanOrEqual(0);
+      }
+    }
+
+    // Vegetarian filter excludes omnivore items
+    const vegResults = searchItalianFoods('', { dietPreference: 'vegetarian' });
+    expect(vegResults.length).toBeGreaterThanOrEqual(150);
+    expect(vegResults.every((f) => f.vegetarian)).toBe(true);
+  });
+
+  it('contains at least 30 vegetarian recipes, with >= 20 verified strictly Low-FODMAP (< 0.70 across all 6 subgroups)', () => {
+    expect(VEGETARIAN_RECIPES.length).toBeGreaterThanOrEqual(30);
+
+    const lowFodmapRecipes = VEGETARIAN_RECIPES.filter(
+      (r) => r.strictLowFodmap
+    );
+    expect(lowFodmapRecipes.length).toBeGreaterThanOrEqual(20);
+
+    for (const recipe of VEGETARIAN_RECIPES) {
+      const scaled = computeScaledRecipe(recipe, 1);
+      expect(scaled.kcal).toBeGreaterThan(50);
+      expect(Number.isNaN(scaled.kcal)).toBe(false);
+      expect(Number.isNaN(scaled.protein)).toBe(false);
+      expect(scaled.ingredients.length).toBeGreaterThanOrEqual(2);
+
+      if (recipe.strictLowFodmap) {
+        expect(scaled.fodmapEval.level).toBe('low');
+        expect(scaled.fodmapEval.maxLoad).toBeLessThan(0.7);
+      }
+    }
+
+    expect(SPINTA_MESSAGES_POOL.length).toBeGreaterThanOrEqual(24);
+  });
+});
+
+describe('5. Safe Storage, Corrupt Data Recovery & Strict Demo Mode Isolation', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  it('isolates Demo Mode completely from real user data and restores real data untouched', () => {
+    const realStore = createDefaultStoreData();
+    realStore.profile.onboarded = true;
+    realStore.profile.weightKg = 68.5;
+    realStore.days['2026-12-30'] = {
+      date: '2026-12-30',
+      waterGlasses: 7,
+      entries: [
+        {
+          id: 'real-meal-1',
+          meal: 'colazione',
+          name: 'La mia colazione vera',
+          kcal: 380,
+          protein: 18,
+          carbs: 48,
+          fat: 11,
+          fodmap: scaleFodmapProfile(undefined, 0),
+          createdAt: '2026-12-30T08:00:00Z',
+        },
+      ],
+    };
+    saveRealStoreData(realStore);
+
+    // Enable Demo Mode
+    const demoData = setDemoMode(true, '2026-12-30');
+    expect(Object.keys(demoData.days).length).toBe(30);
+    expect(loadActiveStore('2026-12-30').demoActive).toBe(true);
+
+    // Real data in kalo_data_v1 must remain untouched while Demo Mode is active
+    const underlyingReal = loadRealStoreData();
+    expect(underlyingReal.profile.weightKg).toBe(68.5);
+    expect(Object.keys(underlyingReal.days)).toEqual(['2026-12-30']);
+    expect(underlyingReal.days['2026-12-30'].entries[0].name).toBe(
+      'La mia colazione vera'
+    );
+
+    // Disable Demo Mode -> real data returns intact
+    const restored = setDemoMode(false, '2026-12-30');
+    expect(loadActiveStore('2026-12-30').demoActive).toBe(false);
+    expect(restored.profile.weightKg).toBe(68.5);
+    expect(restored.days['2026-12-30'].waterGlasses).toBe(7);
+    expect(restored.days['2026-12-30'].entries[0].kcal).toBe(380);
+  });
+
+  it('recovers gracefully from corrupted localStorage and excludes Gemini API key from JSON exports', () => {
+    window.localStorage.setItem(STORAGE_KEY, '{corrupted_json!!!');
+    const recovered = loadRealStoreData();
+    expect(recovered.version).toBe(1);
+    expect(recovered.profile.stepsGoal).toBeGreaterThan(0);
+
+    const dirtySanitized = sanitizeStoreData({
+      profile: { age: 'not-a-number', weightKg: -50, sex: 'invalid' },
+      days: { 'bad-date': {}, '2026-12-30': { waterGlasses: 999 } },
+    });
+    expect(dirtySanitized.profile.weightKg).toBeGreaterThanOrEqual(35);
+    expect(dirtySanitized.days['bad-date']).toBeUndefined();
+    expect(dirtySanitized.days['2026-12-30'].waterGlasses).toBe(30);
+
+    // Verify API key is never included in exported backup JSON
+    saveGeminiApiKey('AIzaSySuperSecretPersonalKey123');
+    const backupText = exportBackupJson(recovered);
+    expect(backupText).not.toContain('AIzaSySuperSecretPersonalKey123');
+
+    const reimported = parseImportedBackupJson(backupText);
+    expect(reimported.version).toBe(1);
+    expect(reimported.profile.onboarded).toBe(true);
+  });
+});
