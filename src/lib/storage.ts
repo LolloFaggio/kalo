@@ -312,7 +312,7 @@ export function sanitizeStoreData(raw: unknown): KaloStoreData {
   const cachedProducts = Array.isArray(obj.cachedProducts)
     ? (obj.cachedProducts as KaloStoreData['cachedProducts'])
         .filter((p) => p && typeof p === 'object' && typeof p.name === 'string')
-        .slice(0, 60)
+        .slice(0, 300)
     : [];
 
   return {

@@ -22,6 +22,7 @@ import {
   computeScaledRecipe,
   VEGETARIAN_RECIPES,
 } from '../data/vegetarianRecipes';
+import { cleanOffBrand, mapOffProduct } from '../lib/openFoodFacts';
 import { SPINTA_MESSAGES_POOL } from '../data/dailySpinte';
 import {
   createDefaultStoreData,
@@ -322,9 +323,9 @@ describe('3. fodmapEngine (6 Subgroups Gram Scaling, Meal Stacking, Ingredient S
   });
 });
 
-describe('4. Offline Fresh Food DB (150+) & Vegetarian Recipes (30+ / 20+ Low-FODMAP) Integrity', () => {
-  it('contains at least 150 fresh Italian foods with valid numbers, unique IDs, and zero NaN', () => {
-    expect(ITALIAN_FOODS.length).toBeGreaterThanOrEqual(150);
+describe('4. Offline Fresh Food DB (900+) & Vegetarian Recipes (30+ / 20+ Low-FODMAP) Integrity', () => {
+  it('contains 900+ Italian foods & dishes with valid numbers, unique IDs, and zero NaN', () => {
+    expect(ITALIAN_FOODS.length).toBeGreaterThanOrEqual(900);
 
     const ids = new Set<string>();
     for (const food of ITALIAN_FOODS) {
@@ -352,7 +353,7 @@ describe('4. Offline Fresh Food DB (150+) & Vegetarian Recipes (30+ / 20+ Low-FO
 
     // Vegetarian filter excludes omnivore items
     const vegResults = searchItalianFoods('', { dietPreference: 'vegetarian' });
-    expect(vegResults.length).toBeGreaterThanOrEqual(150);
+    expect(vegResults.length).toBeGreaterThanOrEqual(800);
     expect(vegResults.every((f) => f.vegetarian)).toBe(true);
   });
 
@@ -378,6 +379,41 @@ describe('4. Offline Fresh Food DB (150+) & Vegetarian Recipes (30+ / 20+ Low-FO
     }
 
     expect(SPINTA_MESSAGES_POOL.length).toBeGreaterThanOrEqual(24);
+    // Log exact count for verification
+    console.info(
+      `[Kalo Catalog] Offline foods: ${ITALIAN_FOODS.length}, Vegetarian: ${
+        ITALIAN_FOODS.filter((f) => f.vegetarian).length
+      }`
+    );
+  });
+
+  it('maps Open Food Facts Search-a-licious v3 hits (4M+ catalog) cleanly with brand normalization and FODMAP triggers', () => {
+    expect(cleanOffBrand(['xx:mulino-bianco', 'en:barilla'])).toBe(
+      'Mulino Bianco'
+    );
+    expect(cleanOffBrand('xx:fage')).toBe('Fage');
+
+    const mapped = mapOffProduct({
+      code: '8000500310397',
+      brands: ['xx:nutella', 'xx:ferrero'],
+      product_name_it: 'Nutella Biscuits',
+      serving_quantity: 28,
+      serving_size: '2 biscotti (28 g)',
+      ingredients_text_it:
+        'Crema alle _NOCCIOLE_ e al cacao 40% (zucchero, olio di palma, nocciole, _LATTE_ scremato in polvere), farina di _FRUMENTO_.',
+      nutriments: {
+        'energy-kcal_100g': 515,
+        proteins_100g: 7.9,
+        carbohydrates_100g: 63.3,
+        fat_100g: 24.8,
+      },
+    });
+
+    expect(mapped).not.toBeNull();
+    expect(mapped?.brand).toBe('Nutella');
+    expect(mapped?.portionGrams).toBe(28);
+    expect(mapped?.detectedTriggers).toContain('Frumento / Grano');
+    expect(mapped?.detectedTriggers).toContain('Lattosio / Siero di latte');
   });
 });
 

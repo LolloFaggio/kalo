@@ -4,7 +4,9 @@ import {
   Bookmark,
   Camera,
   Check,
+  ChevronDown,
   ChevronLeft,
+  Globe,
   Loader2,
   Minus,
   Plus,
@@ -30,9 +32,11 @@ import type {
 } from '../types/kalo';
 import {
   FOOD_CATEGORY_LABELS,
+  ITALIAN_FOODS,
   searchItalianFoods,
 } from '../data/italianFoods';
 import { calculateFoodNutrition } from '../lib/calorieEngine';
+import { formatItalianInt } from '../lib/dateUtils';
 import {
   analyzeIngredientsFodmap,
   evaluateFodmapProfile,
@@ -105,15 +109,29 @@ export function AddFoodSheet({
 }) {
   const [meal, setMeal] = useState<MealType>(initialMeal);
   const [mode, setMode] = useState<
-    'search' | 'quick' | 'favorites' | 'barcode' | 'ai_photo'
+    | 'search'
+    | 'quick'
+    | 'favorites'
+    | 'barcode'
+    | 'ai_photo'
+    | 'create_custom'
   >('search');
 
-  // Search state
+  // Search state (1,000+ Offline Italian Catalog + 4,000,000+ Live Cloud Catalog)
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<FoodCategory | 'tutti'>('tutti');
   const [onlyLowFodmap, setOnlyLowFodmap] = useState(false);
+  const [offlineLimit, setOfflineLimit] = useState(40);
+
+  const [cloudScope, setCloudScope] = useState<'italy_first' | 'global'>(
+    'italy_first'
+  );
   const [liveProducts, setLiveProducts] = useState<PackagedFoodProduct[]>([]);
+  const [liveTotalCount, setLiveTotalCount] = useState(0);
+  const [livePage, setLivePage] = useState(1);
+  const [liveHasMore, setLiveHasMore] = useState(false);
   const [liveLoading, setLiveLoading] = useState(false);
+  const [liveLoadingMore, setLiveLoadingMore] = useState(false);
   const [liveOffline, setLiveOffline] = useState(false);
 
   // Selected food quantity picker
@@ -131,6 +149,16 @@ export function AddFoodSheet({
   const [quickFodmapLevel, setQuickFodmapLevel] = useState<FodmapLevel>('low');
   const [quickSaveFav, setQuickSaveFav] = useState(false);
 
+  // Direct Custom Food Creator state
+  const [customName, setCustomName] = useState('');
+  const [customBrand, setCustomBrand] = useState('');
+  const [customPortionG, setCustomPortionG] = useState('100');
+  const [customKcal, setCustomKcal] = useState('');
+  const [customProtein, setCustomProtein] = useState('');
+  const [customCarbs, setCustomCarbs] = useState('');
+  const [customFat, setCustomFat] = useState('');
+  const [customIngredients, setCustomIngredients] = useState('');
+
   // AI Dish Photo state
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
@@ -144,15 +172,23 @@ export function AddFoodSheet({
       setMode('search');
       setSelectedFood(null);
       setAiError('');
+      setOfflineLimit(40);
     }
   }, [isOpen, initialMeal]);
 
-  // Debounced 350ms Open Food Facts live search
+  useEffect(() => {
+    setOfflineLimit(40);
+  }, [query, category, onlyLowFodmap]);
+
+  // Debounced 250ms live search over 4,000,000+ Open Food Facts Search-a-licious products
   useEffect(() => {
     if (!isOpen || mode !== 'search') return;
     const trimmed = query.trim();
     if (trimmed.length < 2) {
       setLiveProducts([]);
+      setLiveTotalCount(0);
+      setLivePage(1);
+      setLiveHasMore(false);
       setLiveLoading(false);
       setLiveOffline(false);
       return;
@@ -160,20 +196,50 @@ export function AddFoodSheet({
 
     const controller = new AbortController();
     setLiveLoading(true);
+    setLivePage(1);
+
     const timer = window.setTimeout(async () => {
-      const res = await searchOpenFoodFacts(trimmed, controller.signal);
+      const res = await searchOpenFoodFacts(trimmed, {
+        page: 1,
+        pageSize: 24,
+        scope: cloudScope,
+        signal: controller.signal,
+      });
       if (!controller.signal.aborted) {
         setLiveProducts(res.products);
+        setLiveTotalCount(res.totalCount);
+        setLiveHasMore(res.hasMore);
         setLiveOffline(res.offline);
         setLiveLoading(false);
       }
-    }, 350);
+    }, 250);
 
     return () => {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [query, isOpen, mode]);
+  }, [query, cloudScope, isOpen, mode]);
+
+  const handleLoadMoreLiveProducts = async () => {
+    if (liveLoadingMore || !liveHasMore) return;
+    const nextPage = livePage + 1;
+    setLiveLoadingMore(true);
+
+    const res = await searchOpenFoodFacts(query.trim(), {
+      page: nextPage,
+      pageSize: 24,
+      scope: cloudScope,
+    });
+
+    setLiveProducts((prev) => {
+      const existingIds = new Set(prev.map((p) => p.id));
+      const fresh = res.products.filter((p) => !existingIds.has(p.id));
+      return [...prev, ...fresh];
+    });
+    setLivePage(nextPage);
+    setLiveHasMore(res.hasMore);
+    setLiveLoadingMore(false);
+  };
 
   const offlineResults = useMemo(() => {
     return searchItalianFoods(query, {
@@ -185,7 +251,7 @@ export function AddFoodSheet({
 
   const matchingCachedProducts = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return cachedProducts.slice(0, 5);
+    if (!q) return cachedProducts.slice(0, 6);
     return cachedProducts.filter(
       (p) =>
         p.name.toLowerCase().includes(q) ||
@@ -292,6 +358,52 @@ export function AddFoodSheet({
 
     onAddEntries([entry], MEAL_LABELS[meal]);
     onClose();
+  };
+
+  const handleSaveCustomCreatedFood = () => {
+    const kcal = Math.round(Number(customKcal.replace(',', '.')) || 0);
+    if (!customName.trim() || kcal < 0 || customKcal.trim() === '') return;
+
+    const portionGrams = Math.max(
+      1,
+      Math.round(Number(customPortionG.replace(',', '.')) || 100)
+    );
+    const analysis = analyzeIngredientsFodmap(
+      customIngredients,
+      `${customName} ${customBrand}`
+    );
+
+    const product: PackagedFoodProduct = {
+      id: `custom-user-${Date.now()}`,
+      name: customName.trim(),
+      brand: customBrand.trim() || 'I miei cibi',
+      kcalPer100g: kcal,
+      proteinPer100g:
+        Math.round((Number(customProtein.replace(',', '.')) || 0) * 10) / 10,
+      carbsPer100g:
+        Math.round((Number(customCarbs.replace(',', '.')) || 0) * 10) / 10,
+      fatPer100g:
+        Math.round((Number(customFat.replace(',', '.')) || 0) * 10) / 10,
+      portionGrams,
+      portionLabel: `1 porzione (${portionGrams}g)`,
+      ingredientsText: customIngredients.trim() || undefined,
+      fodmapPer100g: analysis.estimatedPer100g,
+      detectedTriggers: Array.from(
+        new Set(analysis.triggers.map((t) => t.label))
+      ),
+      source: 'custom',
+    };
+
+    onCacheProduct(product);
+    setCustomName('');
+    setCustomBrand('');
+    setCustomKcal('');
+    setCustomProtein('');
+    setCustomCarbs('');
+    setCustomFat('');
+    setCustomIngredients('');
+    setMode('search');
+    openFoodPicker(mapPackagedToSelectable(product));
   };
 
   const handleQuickAddSubmit = () => {
@@ -439,9 +551,17 @@ export function AddFoodSheet({
         <div className="px-4 pt-3 pb-2.5 border-b border-line shrink-0">
           <div className="mx-auto mb-2.5 h-1 w-10 rounded-full bg-line-strong" />
           <div className="flex items-center justify-between gap-2">
-            <h3 className="font-editorial text-xl font-semibold text-ink">
-              {selectedFood ? 'Scegli la quantità' : 'Aggiungi al diario'}
-            </h3>
+            <div>
+              <h3 className="font-editorial text-xl font-semibold text-ink leading-tight">
+                {selectedFood ? 'Scegli la quantità' : 'Aggiungi al diario'}
+              </h3>
+              {!selectedFood && mode === 'search' && (
+                <p className="text-[11px] text-muted num">
+                  {formatItalianInt(ITALIAN_FOODS.length)} cibi italiani offline +
+                  4.000.000+ prodotti supermercato
+                </p>
+              )}
+            </div>
             <button
               type="button"
               onClick={onClose}
@@ -472,48 +592,53 @@ export function AddFoodSheet({
             )}
           </div>
 
-          {/* Mode Tabs (hidden while editing quantity of a selected food) */}
-          {!selectedFood && mode !== 'barcode' && mode !== 'ai_photo' && (
-            <div className="mt-2.5 grid grid-cols-3 gap-1.5 rounded-2xl bg-subtle p-1">
-              <button
-                type="button"
-                onClick={() => setMode('search')}
-                className={`flex items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-semibold transition-all ${
-                  mode === 'search'
-                    ? 'bg-card text-ink shadow-xs'
-                    : 'text-muted'
-                }`}
-              >
-                <Search className="h-3.5 w-3.5" />
-                <span>Cerca cibo</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setMode('quick')}
-                className={`flex items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-semibold transition-all ${
-                  mode === 'quick' ? 'bg-card text-ink shadow-xs' : 'text-muted'
-                }`}
-              >
-                <Zap className="h-3.5 w-3.5" />
-                <span>Lampo</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setMode('favorites')}
-                className={`flex items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-semibold transition-all ${
-                  mode === 'favorites'
-                    ? 'bg-card text-ink shadow-xs'
-                    : 'text-muted'
-                }`}
-              >
-                <Star className="h-3.5 w-3.5" />
-                <span>Salvati</span>
-              </button>
-            </div>
-          )}
+          {/* Mode Tabs */}
+          {!selectedFood &&
+            mode !== 'barcode' &&
+            mode !== 'ai_photo' &&
+            mode !== 'create_custom' && (
+              <div className="mt-2.5 grid grid-cols-3 gap-1.5 rounded-2xl bg-subtle p-1">
+                <button
+                  type="button"
+                  onClick={() => setMode('search')}
+                  className={`flex items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-semibold transition-all ${
+                    mode === 'search'
+                      ? 'bg-card text-ink shadow-xs'
+                      : 'text-muted'
+                  }`}
+                >
+                  <Search className="h-3.5 w-3.5" />
+                  <span>Cerca cibo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMode('quick')}
+                  className={`flex items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-semibold transition-all ${
+                    mode === 'quick'
+                      ? 'bg-card text-ink shadow-xs'
+                      : 'text-muted'
+                  }`}
+                >
+                  <Zap className="h-3.5 w-3.5" />
+                  <span>Lampo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMode('favorites')}
+                  className={`flex items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-semibold transition-all ${
+                    mode === 'favorites'
+                      ? 'bg-card text-ink shadow-xs'
+                      : 'text-muted'
+                  }`}
+                >
+                  <Star className="h-3.5 w-3.5" />
+                  <span>Salvati</span>
+                </button>
+              </div>
+            )}
         </div>
 
-        {/* Hidden file input for Gemini Dish Photo (only mounted when key is active) */}
+        {/* Hidden file input for Gemini Dish Photo */}
         {geminiApiKey && (
           <input
             ref={photoInputRef}
@@ -624,7 +749,7 @@ export function AddFoodSheet({
                   <button
                     type="button"
                     onClick={() => setQtyMode('portions')}
-                    className={`rounded-xl py-2 text-xs font-semibold ${
+                    className={`rounded-xl py-2 text-xs font-semibold truncate px-2 ${
                       qtyMode === 'portions'
                         ? 'bg-card text-ink shadow-xs'
                         : 'text-muted'
@@ -654,7 +779,8 @@ export function AddFoodSheet({
                       <button
                         type="button"
                         onClick={() => {
-                          const cur = Number(portionsCount.replace(',', '.')) || 1;
+                          const cur =
+                            Number(portionsCount.replace(',', '.')) || 1;
                           setPortionsCount(String(Math.max(0.25, cur - 0.5)));
                         }}
                         className="h-11 w-11 rounded-2xl bg-subtle border border-line flex items-center justify-center text-ink"
@@ -671,7 +797,8 @@ export function AddFoodSheet({
                       <button
                         type="button"
                         onClick={() => {
-                          const cur = Number(portionsCount.replace(',', '.')) || 0;
+                          const cur =
+                            Number(portionsCount.replace(',', '.')) || 0;
                           setPortionsCount(String(cur + 0.5));
                         }}
                         className="h-11 w-11 rounded-2xl bg-subtle border border-line flex items-center justify-center text-ink"
@@ -704,7 +831,7 @@ export function AddFoodSheet({
                         inputMode="numeric"
                         value={gramsInput}
                         onChange={(e) => setGramsInput(e.target.value)}
-                        className="w-full rounded-2xl bg-subtle border border-line px-4 py-2.5 num font-semibold text-ink pr-12"
+                        className="w-full rounded-2xl bg-subtle border border-line px-4 py-2.5 num font-semibold text-ink pr-16"
                       />
                       <span className="absolute right-4 top-1/2 -translate-y-1/2 text-xs font-semibold text-muted">
                         grammi
@@ -754,9 +881,13 @@ export function AddFoodSheet({
                       <p className="font-medium text-ink">
                         {selectedIngredientAnalysis.summaryNote}
                       </p>
-                      {selectedIngredientAnalysis.exceptionsDetected.length > 0 && (
+                      {selectedIngredientAnalysis.exceptionsDetected.length >
+                        0 && (
                         <p className="text-sage font-medium">
-                          ✓ {selectedIngredientAnalysis.exceptionsDetected.join(' · ')}
+                          ✓{' '}
+                          {selectedIngredientAnalysis.exceptionsDetected.join(
+                            ' · '
+                          )}
                         </p>
                       )}
                     </div>
@@ -793,8 +924,128 @@ export function AddFoodSheet({
               }}
               onBack={() => setMode('search')}
             />
+          ) : mode === 'create_custom' ? (
+            /* 3. CREATE NEW CUSTOM FOOD IN USER LIBRARY */
+            <div className="space-y-3.5 animate-soft-in">
+              <div className="flex items-center justify-between">
+                <button
+                  type="button"
+                  onClick={() => setMode('search')}
+                  className="inline-flex items-center gap-1 rounded-full bg-subtle px-3 py-1.5 text-xs font-semibold text-ink"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  <span>Torna alla ricerca</span>
+                </button>
+                <span className="text-xs font-semibold text-muted">
+                  Nuovo alimento personale
+                </span>
+              </div>
+
+              <p className="text-xs text-muted">
+                Crea qualsiasi cibo, ricetta di famiglia o prodotto locale:
+                resterà sempre disponibile nella tua ricerca personale.
+              </p>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <input
+                  type="text"
+                  placeholder="Nome alimento *"
+                  value={customName}
+                  onChange={(e) => setCustomName(e.target.value)}
+                  className="col-span-2 rounded-2xl bg-subtle border border-line px-3.5 py-2.5 text-ink focus:outline-none focus:border-terracotta"
+                />
+                <input
+                  type="text"
+                  placeholder="Marca / Note (opz.)"
+                  value={customBrand}
+                  onChange={(e) => setCustomBrand(e.target.value)}
+                  className="rounded-2xl bg-subtle border border-line px-3.5 py-2 text-ink"
+                />
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  placeholder="Porzione (g)"
+                  value={customPortionG}
+                  onChange={(e) => setCustomPortionG(e.target.value)}
+                  className="rounded-2xl bg-subtle border border-line px-3.5 py-2 text-ink num"
+                />
+              </div>
+
+              <div className="grid grid-cols-4 gap-2">
+                <label className="block">
+                  <span className="text-[11px] text-muted block truncate">
+                    Kcal/100g *
+                  </span>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    value={customKcal}
+                    onChange={(e) => setCustomKcal(e.target.value)}
+                    className="mt-0.5 w-full rounded-xl bg-subtle border border-line px-2.5 py-2 text-ink num"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-[11px] text-muted block truncate">
+                    Prot (g)
+                  </span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={customProtein}
+                    onChange={(e) => setCustomProtein(e.target.value)}
+                    className="mt-0.5 w-full rounded-xl bg-subtle border border-line px-2.5 py-2 text-ink num"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-[11px] text-muted block truncate">
+                    Carb (g)
+                  </span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={customCarbs}
+                    onChange={(e) => setCustomCarbs(e.target.value)}
+                    className="mt-0.5 w-full rounded-xl bg-subtle border border-line px-2.5 py-2 text-ink num"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-[11px] text-muted block truncate">
+                    Grassi (g)
+                  </span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={customFat}
+                    onChange={(e) => setCustomFat(e.target.value)}
+                    className="mt-0.5 w-full rounded-xl bg-subtle border border-line px-2.5 py-2 text-ink num"
+                  />
+                </label>
+              </div>
+
+              <textarea
+                rows={2}
+                placeholder="Lista ingredienti opzionale (per analisi FODMAP automatica)"
+                value={customIngredients}
+                onChange={(e) => setCustomIngredients(e.target.value)}
+                className="w-full rounded-2xl bg-subtle border border-line px-3.5 py-2 text-ink"
+              />
+
+              <button
+                type="button"
+                disabled={
+                  !customName.trim() ||
+                  customKcal.trim() === '' ||
+                  Number(customKcal.replace(',', '.')) < 0
+                }
+                onClick={handleSaveCustomCreatedFood}
+                className="w-full flex items-center justify-center gap-2 rounded-2xl bg-terracotta disabled:opacity-45 text-white font-semibold py-3.5 px-4 text-sm"
+              >
+                <Check className="h-4 w-4" />
+                <span>Salva e scegli porzione</span>
+              </button>
+            </div>
           ) : mode === 'ai_photo' ? (
-            /* 3. GEMINI AI DISH PHOTO REVIEW */
+            /* 4. GEMINI AI DISH PHOTO REVIEW */
             <div className="space-y-4 animate-soft-in">
               <div className="flex items-center justify-between">
                 <button
@@ -885,9 +1136,7 @@ export function AddFoodSheet({
                           </label>
                           {profile.lowFodmapMode && (
                             <FodmapBadge
-                              level={
-                                evaluateFodmapProfile(item.fodmap).level
-                              }
+                              level={evaluateFodmapProfile(item.fodmap).level}
                               compact
                             />
                           )}
@@ -907,7 +1156,9 @@ export function AddFoodSheet({
                             <span className="text-xs text-muted">g</span>
                           </div>
                           <div className="text-xs num text-muted">
-                            <strong className="text-ink">{item.kcal} kcal</strong>{' '}
+                            <strong className="text-ink">
+                              {item.kcal} kcal
+                            </strong>{' '}
                             · P {item.protein}g · C {item.carbs}g · G {item.fat}g
                           </div>
                         </div>
@@ -939,7 +1190,7 @@ export function AddFoodSheet({
               )}
             </div>
           ) : mode === 'search' ? (
-            /* 4. UNIFIED SEARCH (FAVORITES + 193 FRESH DB + OPEN FOOD FACTS LIVE) */
+            /* 5. UNIFIED SEARCH (1,000+ OFFLINE ITALIAN FOODS + 4,000,000+ LIVE CLOUD SUPERMARKET DB) */
             <div className="space-y-3">
               {/* Search input + Barcode + Conditional AI Photo button */}
               <div className="flex gap-2">
@@ -948,7 +1199,7 @@ export function AddFoodSheet({
                   <input
                     id="food-search-input"
                     type="search"
-                    placeholder="Cerca fresco o marca supermercato..."
+                    placeholder="Cerca cibo, piatto o marca (es. Fage, Barilla)..."
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                     className="w-full rounded-2xl bg-subtle border border-line pl-9 pr-8 py-2.5 text-ink focus:outline-none focus:border-terracotta"
@@ -990,7 +1241,7 @@ export function AddFoodSheet({
                 )}
               </div>
 
-              {/* Filter Chips */}
+              {/* Filter Chips + Create Custom Food Chip */}
               <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
                 {profile.lowFodmapMode && (
                   <button
@@ -1020,9 +1271,21 @@ export function AddFoodSheet({
                     {FOOD_CATEGORY_LABELS[cat]}
                   </button>
                 ))}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCustomName(query.trim());
+                    setMode('create_custom');
+                  }}
+                  className="shrink-0 inline-flex items-center gap-1 rounded-full bg-terracotta-soft border border-terracotta/30 px-3 py-1 text-xs font-semibold text-terracotta"
+                >
+                  <Plus className="h-3 w-3" />
+                  <span>Crea nuovo cibo</span>
+                </button>
               </div>
 
-              {/* Discreet 1-line link when AI key is not configured (Zero dead buttons rule) */}
+              {/* Discreet 1-line link when AI key is not configured */}
               {!geminiApiKey && !query && (
                 <button
                   type="button"
@@ -1035,7 +1298,8 @@ export function AddFoodSheet({
                   <span className="inline-flex items-center gap-1.5">
                     <Sparkles className="h-3.5 w-3.5 text-amber shrink-0" />
                     <span>
-                      Vuoi stimare un piatto con una foto? Attiva Gemini AI gratuito
+                      Vuoi stimare un piatto con una foto? Attiva Gemini AI
+                      gratuito
                     </span>
                   </span>
                   <span className="font-semibold text-terracotta ml-2">
@@ -1044,11 +1308,128 @@ export function AddFoodSheet({
                 </button>
               )}
 
-              {/* Cached / Scanned Products matching search */}
+              {/* 5A. LIVE SUPERMARKET & BRANDED CATALOG (4,000,000+ PRODUCTS) - SHOWN PROMINENTLY WHEN TYPING */}
+              {query.trim().length >= 2 && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-muted truncate num">
+                        Supermercati & Marche
+                        {liveTotalCount > 0
+                          ? ` (${formatItalianInt(liveTotalCount)} trovati)`
+                          : ''}
+                      </span>
+                      {liveLoading && (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-terracotta shrink-0" />
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCloudScope((s) =>
+                          s === 'italy_first' ? 'global' : 'italy_first'
+                        )
+                      }
+                      className="shrink-0 inline-flex items-center gap-1 rounded-full bg-subtle px-2.5 py-0.5 text-[11px] font-semibold text-ink border border-line"
+                    >
+                      <Globe className="h-3 w-3 text-terracotta" />
+                      <span>
+                        {cloudScope === 'italy_first'
+                          ? 'Italia + Mondo'
+                          : '4M+ Globale'}
+                      </span>
+                    </button>
+                  </div>
+
+                  {liveOffline && (
+                    <div className="flex items-center gap-2 rounded-2xl bg-subtle px-3 py-2 text-xs text-muted">
+                      <WifiOff className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        Offline: ricerca attiva sui{' '}
+                        {formatItalianInt(ITALIAN_FOODS.length)} alimenti
+                        integrati.
+                      </span>
+                    </div>
+                  )}
+
+                  {liveProducts
+                    .filter((prod) => {
+                      if (!onlyLowFodmap) return true;
+                      const ev = evaluateFodmapProfile(
+                        scaleFodmapProfile(prod.fodmapPer100g, prod.portionGrams)
+                      );
+                      return ev.level === 'low';
+                    })
+                    .map((prod) => {
+                      const portionEval = evaluateFodmapProfile(
+                        scaleFodmapProfile(prod.fodmapPer100g, prod.portionGrams)
+                      );
+                      const portionKcal = Math.round(
+                        (prod.kcalPer100g * prod.portionGrams) / 100
+                      );
+                      return (
+                        <button
+                          key={prod.id}
+                          type="button"
+                          onClick={() => {
+                            onCacheProduct(prod);
+                            openFoodPicker(mapPackagedToSelectable(prod));
+                          }}
+                          className="w-full flex items-center justify-between gap-2 rounded-2xl bg-subtle/55 hover:bg-subtle border border-line px-3.5 py-2.5 text-left transition-colors"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="text-sm font-semibold text-ink truncate">
+                              {prod.name}
+                            </div>
+                            <div className="text-xs text-muted truncate num">
+                              {prod.brand ? `${prod.brand} · ` : ''}
+                              {prod.portionLabel} · {prod.kcalPer100g} kcal/100g
+                              {prod.detectedTriggers &&
+                              prod.detectedTriggers.length > 0
+                                ? ` · ${prod.detectedTriggers.slice(0, 2).join(', ')}`
+                                : ''}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {profile.lowFodmapMode && (
+                              <FodmapBadge level={portionEval.level} compact />
+                            )}
+                            <span className="num text-xs font-semibold text-terracotta">
+                              {portionKcal} kcal
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+
+                  {liveHasMore && (
+                    <button
+                      id="load-more-cloud-foods-btn"
+                      type="button"
+                      disabled={liveLoadingMore}
+                      onClick={() => void handleLoadMoreLiveProducts()}
+                      className="w-full flex items-center justify-center gap-1.5 rounded-2xl bg-subtle hover:bg-subtle-hover border border-line py-2.5 text-xs font-semibold text-ink"
+                    >
+                      {liveLoadingMore ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-terracotta" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5 text-terracotta" />
+                      )}
+                      <span>
+                        Carica altri prodotti (da{' '}
+                        {formatItalianInt(liveTotalCount)} risultati)
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* 5B. RECENT, SCANNED & USER-CREATED PRODUCTS */}
               {matchingCachedProducts.length > 0 && category === 'tutti' && (
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-semibold uppercase tracking-wider text-muted px-1">
-                    Recenti & Scansionati
+                    I miei cibi recenti & personalizzati
                   </div>
                   {matchingCachedProducts.map((prod) => {
                     const portionEval = evaluateFodmapProfile(
@@ -1089,15 +1470,15 @@ export function AddFoodSheet({
                 </div>
               )}
 
-              {/* Fresh Offline Database Results */}
+              {/* 5C. BUILT-IN OFFLINE ITALIAN CATALOG (1,000+ FOODS & DISHES) */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between px-1">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">
-                    Freschi & Cucina Italiana ({offlineResults.length})
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-muted num">
+                    Catalogo Italiano Offline ({formatItalianInt(offlineResults.length)})
                   </span>
                 </div>
 
-                {offlineResults.slice(0, query ? 30 : 40).map((item) => {
+                {offlineResults.slice(0, offlineLimit).map((item) => {
                   const portionKcal = Math.round(
                     (item.kcalPer100g * item.portionGrams) / 100
                   );
@@ -1115,7 +1496,7 @@ export function AddFoodSheet({
                         <div className="text-sm font-semibold text-ink truncate">
                           {item.name}
                         </div>
-                        <div className="text-xs text-muted truncate">
+                        <div className="text-xs text-muted truncate num">
                           {item.portionLabel} · {item.kcalPer100g} kcal/100g
                         </div>
                       </div>
@@ -1130,81 +1511,42 @@ export function AddFoodSheet({
                     </button>
                   );
                 })}
-              </div>
 
-              {/* Open Food Facts Live Results */}
-              {query.trim().length >= 2 && (
-                <div className="space-y-1.5 pt-2">
-                  <div className="flex items-center justify-between px-1">
-                    <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">
-                      Prodotti Supermercato (Open Food Facts)
+                {offlineResults.length > offlineLimit && (
+                  <button
+                    type="button"
+                    onClick={() => setOfflineLimit((n) => n + 60)}
+                    className="w-full flex items-center justify-center gap-1.5 rounded-2xl bg-subtle hover:bg-subtle-hover border border-line py-2.5 text-xs font-semibold text-ink num"
+                  >
+                    <ChevronDown className="h-3.5 w-3.5 text-terracotta" />
+                    <span>
+                      Mostra altri alimenti italiani (
+                      {formatItalianInt(offlineResults.length - offlineLimit)}{' '}
+                      rimanenti)
                     </span>
-                    {liveLoading && (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-terracotta" />
-                    )}
-                  </div>
+                  </button>
+                )}
 
-                  {liveOffline && (
-                    <div className="flex items-center gap-2 rounded-2xl bg-subtle px-3 py-2 text-xs text-muted">
-                      <WifiOff className="h-3.5 w-3.5 shrink-0" />
-                      <span>
-                        Connessione non disponibile: visualizzi i risultati dal
-                        database locale.
-                      </span>
-                    </div>
-                  )}
-
-                  {!liveLoading &&
-                    !liveOffline &&
-                    liveProducts.length === 0 && (
-                      <p className="text-xs text-muted px-1 py-2">
-                        Nessun prodotto confezionato trovato per “{query}”.
-                      </p>
-                    )}
-
-                  {liveProducts.map((prod) => {
-                    const portionEval = evaluateFodmapProfile(
-                      scaleFodmapProfile(prod.fodmapPer100g, prod.portionGrams)
-                    );
-                    return (
-                      <button
-                        key={prod.id}
-                        type="button"
-                        onClick={() => {
-                          onCacheProduct(prod);
-                          openFoodPicker(mapPackagedToSelectable(prod));
-                        }}
-                        className="w-full flex items-center justify-between gap-2 rounded-2xl bg-subtle/50 hover:bg-subtle border border-line px-3.5 py-2.5 text-left"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="text-sm font-semibold text-ink truncate">
-                            {prod.name}
-                          </div>
-                          <div className="text-xs text-muted truncate">
-                            {prod.brand ? `${prod.brand} · ` : ''}
-                            {prod.kcalPer100g} kcal/100g
-                            {prod.detectedTriggers &&
-                            prod.detectedTriggers.length > 0
-                              ? ` · ${prod.detectedTriggers.slice(0, 2).join(', ')}`
-                              : ''}
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          {profile.lowFodmapMode && (
-                            <FodmapBadge level={portionEval.level} compact />
-                          )}
-                          <span className="num text-xs font-semibold text-ink">
-                            {prod.kcalPer100g} kcal
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+                {/* Direct CTA to create custom food if user wants something specific */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCustomName(query.trim());
+                    setMode('create_custom');
+                  }}
+                  className="w-full flex items-center justify-center gap-1.5 rounded-2xl border border-dashed border-line-strong py-2.5 text-xs font-semibold text-muted hover:text-ink"
+                >
+                  <Plus className="h-3.5 w-3.5 text-terracotta" />
+                  <span>
+                    {query.trim()
+                      ? `Crea “${query.trim()}” nei tuoi cibi personali`
+                      : 'Crea un nuovo alimento personalizzato'}
+                  </span>
+                </button>
+              </div>
             </div>
           ) : mode === 'quick' ? (
-            /* 5. AGGIUNTA LAMPO (3 SECONDS) */
+            /* 6. AGGIUNTA LAMPO (3 SECONDS) */
             <div className="space-y-3.5 animate-soft-in">
               <p className="text-xs text-muted">
                 Perfetta quando mangi fuori casa e vuoi annotare una stima
@@ -1350,9 +1692,8 @@ export function AddFoodSheet({
               </button>
             </div>
           ) : (
-            /* 6. PREFERITI & PASTI SALVATI */
+            /* 7. PREFERITI & PASTI SALVATI */
             <div className="space-y-4 animate-soft-in">
-              {/* Saved Meals */}
               <div className="space-y-2">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
                   <Bookmark className="h-3.5 w-3.5 text-terracotta" />
@@ -1361,7 +1702,7 @@ export function AddFoodSheet({
                 {savedMeals.length === 0 ? (
                   <p className="rounded-2xl bg-subtle/60 border border-line p-3 text-xs text-muted">
                     Quando componi un pasto che ami (es. la tua colazione
-                    abituale), tocca “Salva pasto” sulla card in Oggi per
+                    abituale), tocca l’icona segnalibro sulla card in Oggi per
                     ritrovarlo qui in 1 tocco.
                   </p>
                 ) : (
@@ -1407,8 +1748,8 @@ export function AddFoodSheet({
                             {sm.name}
                           </div>
                           <div className="text-xs text-muted num truncate">
-                            {sm.items.length} voci · {totalKcal} kcal → Inserisci
-                            in {MEAL_LABELS[meal]}
+                            {sm.items.length} voci · {totalKcal} kcal →
+                            Inserisci in {MEAL_LABELS[meal]}
                           </div>
                         </button>
                         <button
@@ -1425,7 +1766,6 @@ export function AddFoodSheet({
                 )}
               </div>
 
-              {/* Favorite Single Foods */}
               <div className="space-y-2">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
                   <Star className="h-3.5 w-3.5 text-amber fill-amber" />
@@ -1470,8 +1810,12 @@ export function AddFoodSheet({
                           {fav.name}
                         </div>
                         <div className="text-xs text-muted num">
-                          {fav.portionLabel ?? (fav.grams ? `${fav.grams}g` : '1 porzione')}{' '}
-                          · <strong className="text-terracotta">{fav.kcal} kcal</strong>
+                          {fav.portionLabel ??
+                            (fav.grams ? `${fav.grams}g` : '1 porzione')}{' '}
+                          ·{' '}
+                          <strong className="text-terracotta">
+                            {fav.kcal} kcal
+                          </strong>
                         </div>
                       </button>
                       <button

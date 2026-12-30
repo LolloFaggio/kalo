@@ -415,7 +415,7 @@ export function App() {
       );
       return {
         ...prev,
-        cachedProducts: [product, ...filtered].slice(0, 60),
+        cachedProducts: [product, ...filtered].slice(0, 300),
       };
     });
   };
