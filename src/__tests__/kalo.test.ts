@@ -19,9 +19,10 @@ import {
 } from '../lib/fodmapEngine';
 import { ITALIAN_FOODS, searchItalianFoods } from '../data/italianFoods';
 import {
+  ALL_RECIPES,
   computeScaledRecipe,
-  VEGETARIAN_RECIPES,
-} from '../data/vegetarianRecipes';
+} from '../data/recipes';
+import { FOOD_MAP } from '../data/recipeKit';
 import { cleanOffBrand, mapOffProduct } from '../lib/openFoodFacts';
 import { SPINTA_MESSAGES_POOL } from '../data/dailySpinte';
 import {
@@ -363,14 +364,15 @@ describe('4. Offline Fresh Food DB (900+) & Vegetarian Recipes (30+ / 20+ Low-FO
   });
 
   it('contains at least 30 vegetarian recipes, with >= 20 verified strictly Low-FODMAP (< 0.70 across all 6 subgroups)', () => {
-    expect(VEGETARIAN_RECIPES.length).toBeGreaterThanOrEqual(30);
+    const vegetarianRecipes = ALL_RECIPES.filter((r) => r.vegetarian);
+    expect(vegetarianRecipes.length).toBeGreaterThanOrEqual(30);
 
-    const lowFodmapRecipes = VEGETARIAN_RECIPES.filter(
+    const lowFodmapRecipes = vegetarianRecipes.filter(
       (r) => r.strictLowFodmap
     );
     expect(lowFodmapRecipes.length).toBeGreaterThanOrEqual(20);
 
-    for (const recipe of VEGETARIAN_RECIPES) {
+    for (const recipe of ALL_RECIPES) {
       const scaled = computeScaledRecipe(recipe, 1);
       expect(scaled.kcal).toBeGreaterThan(50);
       expect(Number.isNaN(scaled.kcal)).toBe(false);
@@ -390,6 +392,28 @@ describe('4. Offline Fresh Food DB (900+) & Vegetarian Recipes (30+ / 20+ Low-FO
         ITALIAN_FOODS.filter((f) => f.vegetarian).length
       }`
     );
+  });
+
+  it('offers a complete cookbook: meat & fish recipes, correct diet flags, every filter combination populated', () => {
+    expect(ALL_RECIPES.length).toBeGreaterThanOrEqual(70);
+    expect(new Set(ALL_RECIPES.map((r) => r.id)).size).toBe(ALL_RECIPES.length);
+
+    const nonVegetarian = ALL_RECIPES.filter((r) => !r.vegetarian);
+    expect(nonVegetarian.length).toBeGreaterThanOrEqual(30);
+    expect(nonVegetarian.filter((r) => r.strictLowFodmap).length).toBeGreaterThanOrEqual(20);
+
+    for (const recipe of ALL_RECIPES) {
+      const foods = recipe.ingredients.map((i) => FOOD_MAP.get(i.foodId ?? ''));
+      const hasMeatOrFish = foods.some((f) => f && !f.vegetarian);
+      expect(recipe.vegetarian).toBe(!hasMeatOrFish);
+      if (recipe.vegan) expect(recipe.vegetarian).toBe(true);
+    }
+
+    for (const meal of ['colazione', 'pranzo', 'cena', 'spuntini'] as const) {
+      const forMeal = ALL_RECIPES.filter((r) => r.mealTypes.includes(meal));
+      expect(forMeal.some((r) => r.vegetarian && r.strictLowFodmap)).toBe(true);
+      expect(forMeal.some((r) => !r.vegetarian && r.strictLowFodmap)).toBe(true);
+    }
   });
 
   it('maps Open Food Facts Search-a-licious v3 hits (4M+ catalog) cleanly with brand normalization and FODMAP triggers', () => {

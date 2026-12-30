@@ -178,6 +178,8 @@ export interface Recipe {
   subtitle: string;
   mealTypes: MealType[];
   prepMinutes: number;
+  /** Calcolato: tutti gli ingredienti sono vegetariani (niente carne né pesce). */
+  vegetarian: boolean;
   vegan: boolean;
   strictLowFodmap: boolean;
   ingredients: RecipeIngredient[];

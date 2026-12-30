@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   Check,
   ChefHat,
@@ -17,13 +17,27 @@ import type {
 } from '../types/kalo';
 import type { DayCalorieSummary } from '../lib/calorieEngine';
 import {
+  ALL_RECIPES,
   computeScaledRecipe,
   recipeToLoggedEntry,
-  VEGETARIAN_RECIPES,
-} from '../data/vegetarianRecipes';
+} from '../data/recipes';
 import { formatItalianInt } from '../lib/dateUtils';
 import { FodmapBadge, FodmapSixBars } from './FodmapBadge';
 import { MEAL_LABELS } from './AddFoodSheet';
+
+type DietFilter = 'tutte' | 'vegetariane' | 'lowfodmap' | 'entrambe';
+
+const DIET_FILTER_HINTS: Record<DietFilter, string> = {
+  tutte: 'Carne, pesce e vegetariane: tutto il ricettario',
+  vegetariane: 'Solo piatti senza carne né pesce',
+  lowfodmap: 'Solo ricette Low-FODMAP, con carne, pesce o vegetariane',
+  entrambe: 'Vegetariane e Low-FODMAP insieme',
+};
+
+const VEGAN_FILTER_HINTS: Partial<Record<DietFilter, string>> = {
+  tutte: 'Tutte le ricette vegane',
+  lowfodmap: 'Ricette vegane e Low-FODMAP insieme',
+};
 
 export function RicetteTab({
   profile,
@@ -36,14 +50,34 @@ export function RicetteTab({
 }) {
   const [query, setQuery] = useState('');
   const [mealFilter, setMealFilter] = useState<MealType | 'tutti'>('tutti');
-  const [onlyLowFodmap, setOnlyLowFodmap] = useState(profile.lowFodmapMode);
+  const isVeganProfile = profile.dietPreference === 'vegan';
+  const [dietFilter, setDietFilter] = useState<DietFilter>(
+    profile.dietPreference === 'vegetarian' ? 'vegetariane' : 'tutte'
+  );
   const [withinTodayBudget, setWithinTodayBudget] = useState(false);
   const [onlyQuick, setOnlyQuick] = useState(false);
 
-  // Sync default Low-FODMAP filter whenever user toggles Low-FODMAP mode in profile
-  useEffect(() => {
-    setOnlyLowFodmap(profile.lowFodmapMode);
-  }, [profile.lowFodmapMode]);
+  // Chi segue un profilo vegano vede solo ricette vegane: "Vegetariane" sarebbe un doppione.
+  const dietOptions: [DietFilter, string][] = isVeganProfile
+    ? [
+        ['tutte', 'Vegane'],
+        ['lowfodmap', 'Low-FODMAP'],
+      ]
+    : [
+        ['tutte', 'Tutte'],
+        ['vegetariane', 'Vegetariane'],
+        ['lowfodmap', 'Low-FODMAP'],
+        ['entrambe', 'Entrambe'],
+      ];
+  const effectiveDietFilter: DietFilter =
+    isVeganProfile && (dietFilter === 'vegetariane' || dietFilter === 'entrambe')
+      ? dietFilter === 'entrambe'
+        ? 'lowfodmap'
+        : 'tutte'
+      : dietFilter;
+  const dietHint = isVeganProfile
+    ? VEGAN_FILTER_HINTS[effectiveDietFilter] ?? ''
+    : DIET_FILTER_HINTS[effectiveDietFilter];
 
   // Recipe detail modal state
   const [activeRecipe, setActiveRecipe] = useState<Recipe | null>(null);
@@ -54,12 +88,17 @@ export function RicetteTab({
 
   const filteredRecipes = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return VEGETARIAN_RECIPES.filter((rec) => {
-      if (profile.dietPreference === 'vegan' && !rec.vegan) return false;
+    const needsVegetarian =
+      effectiveDietFilter === 'vegetariane' || effectiveDietFilter === 'entrambe';
+    const needsLowFodmap =
+      effectiveDietFilter === 'lowfodmap' || effectiveDietFilter === 'entrambe';
+    return ALL_RECIPES.filter((rec) => {
+      if (isVeganProfile && !rec.vegan) return false;
+      if (needsVegetarian && !rec.vegetarian) return false;
+      if (needsLowFodmap && !rec.strictLowFodmap) return false;
       if (mealFilter !== 'tutti' && !rec.mealTypes.includes(mealFilter)) {
         return false;
       }
-      if (onlyLowFodmap && !rec.strictLowFodmap) return false;
       if (onlyQuick && rec.prepMinutes > 20) return false;
 
       const scaled1x = computeScaledRecipe(rec, 1);
@@ -77,11 +116,11 @@ export function RicetteTab({
   }, [
     query,
     mealFilter,
-    onlyLowFodmap,
+    effectiveDietFilter,
+    isVeganProfile,
     onlyQuick,
     withinTodayBudget,
     budgetCap,
-    profile.dietPreference,
   ]);
 
   const openRecipeDetail = (recipe: Recipe) => {
@@ -100,11 +139,11 @@ export function RicetteTab({
     <div className="space-y-4 pb-6">
       <div className="pt-1">
         <h1 className="font-editorial text-2xl font-semibold text-ink">
-          Ricettario Vegetariano
+          Ricettario
         </h1>
         <p className="text-xs text-muted mt-0.5">
-          Piatti italiani veri, pesati in grammi e pronti da aggiungere in 1
-          tocco
+          Carne, pesce e vegetariano: piatti italiani veri, pesati in grammi e
+          pronti da aggiungere in 1 tocco
         </p>
       </div>
 
@@ -114,7 +153,7 @@ export function RicetteTab({
         <input
           id="recipe-search-input"
           type="search"
-          placeholder="Cerca per ingrediente (es. tofu, riso, zucca)..."
+          placeholder="Cerca per ingrediente (es. pollo, salmone, zucca)..."
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           className="w-full rounded-2xl bg-card border border-line pl-9 pr-8 py-2.5 text-ink shadow-2xs focus:outline-none focus:border-terracotta"
@@ -129,6 +168,42 @@ export function RicetteTab({
             <X className="h-4 w-4" />
           </button>
         )}
+      </div>
+
+      {/* Diet Filter */}
+      <div className="space-y-1.5">
+        <div
+          role="radiogroup"
+          aria-label="Tipo di ricette"
+          className="flex gap-1 rounded-2xl bg-subtle p-1"
+        >
+          {dietOptions.map(([value, label]) => {
+            const selected = effectiveDietFilter === value;
+            return (
+              <button
+                key={value}
+                id={`diet-filter-${value}`}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                onClick={() => setDietFilter(value)}
+                className={`flex-auto whitespace-nowrap rounded-xl px-2 py-2 text-xs font-semibold transition-all ${
+                  selected
+                    ? value === 'tutte'
+                      ? 'bg-card text-ink shadow-2xs'
+                      : 'bg-sage text-white shadow-2xs'
+                    : 'text-muted hover:text-ink'
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+        <p className="flex items-center gap-1.5 px-1 text-[11px] text-muted">
+          <Leaf className="h-3 w-3 shrink-0 text-sage" />
+          <span>{dietHint}</span>
+        </p>
       </div>
 
       {/* Meal Tabs */}
@@ -159,20 +234,6 @@ export function RicetteTab({
 
       {/* Smart Filter Toggles */}
       <div className="flex flex-wrap gap-1.5">
-        <button
-          id="filter-low-fodmap-recipes"
-          type="button"
-          onClick={() => setOnlyLowFodmap((v) => !v)}
-          className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold border transition-colors ${
-            onlyLowFodmap
-              ? 'bg-sage text-white border-sage'
-              : 'bg-card text-muted border-line'
-          }`}
-        >
-          <Leaf className="h-3.5 w-3.5" />
-          <span>Solo Low-FODMAP</span>
-        </button>
-
         <button
           id="filter-budget-recipes"
           type="button"
@@ -217,8 +278,7 @@ export function RicetteTab({
             Nessuna ricetta con questi filtri
           </p>
           <p className="text-xs text-muted">
-            Prova a disattivare il filtro sul budget rimanente o cerca un altro
-            ingrediente.
+            Prova ad allargare i filtri o cerca un altro ingrediente.
           </p>
           <button
             type="button"
@@ -227,6 +287,7 @@ export function RicetteTab({
               setWithinTodayBudget(false);
               setOnlyQuick(false);
               setMealFilter('tutti');
+              setDietFilter('tutte');
             }}
             className="mt-1 rounded-xl bg-subtle px-3.5 py-2 text-xs font-semibold text-terracotta"
           >
@@ -261,9 +322,9 @@ export function RicetteTab({
                           rec.strictLowFodmap ? 'Low-FODMAP' : undefined
                         }
                       />
-                      {rec.vegan && (
+                      {rec.vegetarian && (
                         <span className="rounded-full bg-subtle px-2 py-0.5 text-[11px] font-medium text-muted">
-                          Vegana
+                          {rec.vegan ? 'Vegana' : 'Vegetariana'}
                         </span>
                       )}
                       <span className="inline-flex items-center gap-1 text-[11px] text-muted num">
