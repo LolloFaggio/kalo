@@ -667,6 +667,38 @@ export function App() {
               onLogRecipeEntry={(entry, mealLabel) =>
                 handleAddEntries([entry], mealLabel)
               }
+              pantry={store.pantry}
+              customRecipes={store.customRecipes}
+              accessToken={accessToken}
+              onAccessRevoked={() =>
+                handleLockDevice('Il PIN è cambiato: inseriscilo di nuovo per continuare.')
+              }
+              onUpdatePantry={(pantry) => updateStore((prev) => ({ ...prev, pantry }))}
+              onSaveCustomRecipe={(recipe) => {
+                updateStore((prev) =>
+                  prev.customRecipes.some((r) => r.id === recipe.id)
+                    ? prev
+                    : { ...prev, customRecipes: [...prev.customRecipes, recipe] }
+                );
+                showToast('Salvata nel ricettario: la trovi tra le tue ricette.', { tone: 'sage' });
+              }}
+              onDeleteCustomRecipe={(id) => {
+                const removed = store.customRecipes.find((r) => r.id === id);
+                updateStore((prev) => ({
+                  ...prev,
+                  customRecipes: prev.customRecipes.filter((r) => r.id !== id),
+                }));
+                if (removed) {
+                  showToast('Ricetta rimossa dal ricettario.', {
+                    undoLabel: 'Annulla',
+                    onUndo: () =>
+                      updateStore((prev) => ({
+                        ...prev,
+                        customRecipes: [...prev.customRecipes, removed],
+                      })),
+                  });
+                }
+              }}
             />
           )}
 

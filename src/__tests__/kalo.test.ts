@@ -23,6 +23,14 @@ import {
   computeScaledRecipe,
 } from '../data/recipes';
 import { FOOD_MAP } from '../data/recipeKit';
+import {
+  buildCustomRecipe,
+  enforceLowFodmapGrams,
+  ingredientFamily,
+  lowFodmapMaxGrams,
+  matchRecipesToPantry,
+  QUICK_PANTRY_IDS,
+} from '../lib/pantry';
 import { cleanOffBrand, mapOffProduct } from '../lib/openFoodFacts';
 import { SPINTA_MESSAGES_POOL } from '../data/dailySpinte';
 import {
@@ -556,5 +564,98 @@ describe('5. Safe Storage, Corrupt Data Recovery, No Demo & Private Access', () 
     const reimported = parseImportedBackupJson(backupText);
     expect(reimported.version).toBe(1);
     expect(reimported.profile.onboarded).toBe(true);
+  });
+});
+
+describe('8. Cosa ho in casa (dispensa e ricette su misura)', () => {
+  it('treats equivalent pantry items as the same family', () => {
+    expect(ingredientFamily('pasta-semola-grano')).toBe(ingredientFamily('pasta-senza-glutine-mais-riso'));
+    expect(ingredientFamily('uovo-intero')).toBe(ingredientFamily('tuorlo-uovo'));
+    expect(ingredientFamily('parmigiano-reggiano')).toBe(ingredientFamily('grana-padano'));
+    expect(ingredientFamily('petto-pollo')).not.toBe(ingredientFamily('fesa-tacchino'));
+    expect(QUICK_PANTRY_IDS.length).toBeGreaterThanOrEqual(20);
+  });
+
+  it('finds cookbook recipes you can already cook, best matches first', () => {
+    const pantry = {
+      items: ['pasta-semola-grano', 'uovo-intero', 'coppa-pancetta-guanciale', 'pecorino-romano'],
+      staples: true,
+    };
+    const matches = matchRecipesToPantry(ALL_RECIPES, pantry);
+    expect(matches.length).toBeGreaterThan(0);
+    expect(matches[0].missing).toHaveLength(0);
+    expect(matches.slice(0, 2).map((m) => m.recipe.id)).toContain('carbonara-classica');
+    for (const m of matches) expect(m.have / m.total).toBeGreaterThanOrEqual(0.6);
+    expect(matchRecipesToPantry(ALL_RECIPES, { items: [], staples: true })).toHaveLength(0);
+  });
+
+  it('rebuilds generated recipes with database nutrition and honest FODMAP/diet flags', () => {
+    const recipe = buildCustomRecipe({
+      id: 'mia-test',
+      title: 'Frittata di zucchine',
+      subtitle: '',
+      mealTypes: ['cena'],
+      prepMinutes: 15,
+      ingredients: [
+        { foodId: 'uovo-intero', grams: 120 },
+        { foodId: 'zucchine', grams: 60 },
+        { foodId: 'olio-evo', grams: 8 },
+        { foodId: 'id-inesistente', grams: 50 },
+      ],
+      steps: ['Sbatti le uova.', 'Cuoci con le zucchine.'],
+      tip: 'Coperchio per farla alta.',
+      createdAt: new Date().toISOString(),
+    });
+    expect(recipe).not.toBeNull();
+    expect(recipe!.ingredients).toHaveLength(3);
+    expect(recipe!.vegetarian).toBe(true);
+    expect(recipe!.vegan).toBe(false);
+    expect(recipe!.strictLowFodmap).toBe(true);
+    expect(recipe!.custom).toBe(true);
+    expect(computeScaledRecipe(recipe!, 1).kcal).toBe(
+      recipe!.ingredients.reduce((a, i) => a + i.kcal, 0)
+    );
+
+    const garlicky = buildCustomRecipe({
+      ...recipe!,
+      id: 'mia-aglio',
+      ingredients: [
+        { foodId: 'pasta-semola-grano', grams: 90 },
+        { foodId: 'aglio-fresco', grams: 6 },
+      ],
+      steps: ['Cuoci.'],
+      createdAt: new Date().toISOString(),
+    });
+    expect(garlicky!.strictLowFodmap).toBe(false);
+    expect(garlicky!.fodmapNote).toMatch(/fruttani/i);
+
+    const fixed = enforceLowFodmapGrams({
+      ...recipe!,
+      ingredients: [
+        { foodId: 'zucchine', grams: 300 },
+        { foodId: 'aglio-fresco', grams: 6 },
+        { foodId: 'uovo-intero', grams: 100 },
+      ],
+      steps: ['Cuoci.'],
+      createdAt: new Date().toISOString(),
+    });
+    const zucchine = fixed.ingredients.find((i) => i.foodId === 'zucchine')!;
+    expect(zucchine.grams).toBe(lowFodmapMaxGrams(FOOD_MAP.get('zucchine')!));
+    expect(fixed.ingredients.some((i) => i.foodId === 'aglio-fresco')).toBe(false);
+  });
+
+  it('sanitizes pantry and saved recipes from storage', () => {
+    const data = sanitizeStoreData({
+      pantry: { items: ['zucchine', 'zucchine', 42, 'DROP TABLE'], staples: false },
+      customRecipes: [
+        { id: 'mia-1', title: 'Ok', mealTypes: ['cena', 'merenda'], ingredients: [{ foodId: 'uovo-intero', grams: 100 }, { foodId: 'zucchine', grams: 60 }], steps: ['a'] },
+        { id: 'mia-2', title: 'Rotta', ingredients: [{ foodId: 'uovo-intero', grams: 100 }] },
+        'spazzatura',
+      ],
+    });
+    expect(data.pantry).toEqual({ items: ['zucchine'], staples: false });
+    expect(data.customRecipes).toHaveLength(1);
+    expect(data.customRecipes[0].mealTypes).toEqual(['cena']);
+    expect(createDefaultStoreData().pantry).toEqual({ items: [], staples: true });
   });
 });

@@ -1,8 +1,10 @@
 import type {
+  CustomRecipeData,
   DayLog,
   HomeWidgetId,
   KaloStoreData,
   LoggedFoodEntry,
+  MealType,
   StatsChartId,
   UIConfig,
   UserProfile,
@@ -58,6 +60,8 @@ export function createDefaultStoreData(): KaloStoreData {
     favoriteFoods: [],
     savedMeals: [],
     cachedProducts: [],
+    pantry: { items: [], staples: true },
+    customRecipes: [],
     ui: {
       theme: 'light',
       homeWidgets: DEFAULT_HOME_WIDGETS.map((w) => ({ ...w })),
@@ -312,6 +316,54 @@ export function sanitizeStoreData(raw: unknown): KaloStoreData {
         .slice(0, 300)
     : [];
 
+  const rawPantry =
+    obj.pantry && typeof obj.pantry === 'object'
+      ? (obj.pantry as Record<string, unknown>)
+      : {};
+  const pantry = {
+    items: Array.isArray(rawPantry.items)
+      ? [
+          ...new Set(
+            rawPantry.items.filter(
+              (id): id is string => typeof id === 'string' && /^[a-z0-9-]{2,64}$/.test(id)
+            )
+          ),
+        ].slice(0, 60)
+      : [],
+    staples: typeof rawPantry.staples === 'boolean' ? rawPantry.staples : true,
+  };
+
+  const MEALS: MealType[] = ['colazione', 'pranzo', 'cena', 'spuntini'];
+  const customRecipes: CustomRecipeData[] = Array.isArray(obj.customRecipes)
+    ? (obj.customRecipes as unknown[])
+        .filter((r): r is Record<string, unknown> => !!r && typeof r === 'object')
+        .map((r) => ({
+          id: typeof r.id === 'string' ? r.id.slice(0, 80) : '',
+          title: typeof r.title === 'string' ? r.title.slice(0, 80) : '',
+          subtitle: typeof r.subtitle === 'string' ? r.subtitle.slice(0, 120) : '',
+          mealTypes: Array.isArray(r.mealTypes)
+            ? r.mealTypes.filter((m): m is MealType => MEALS.includes(m as MealType))
+            : [],
+          prepMinutes: clampNum(r.prepMinutes, 1, 300, 20),
+          ingredients: Array.isArray(r.ingredients)
+            ? (r.ingredients as unknown[])
+                .filter(
+                  (i): i is { foodId: string; grams: unknown } =>
+                    !!i && typeof i === 'object' && typeof (i as { foodId?: unknown }).foodId === 'string'
+                )
+                .map((i) => ({ foodId: i.foodId, grams: clampNum(i.grams, 1, 1000, 50) }))
+                .slice(0, 12)
+            : [],
+          steps: Array.isArray(r.steps)
+            ? r.steps.filter((st): st is string => typeof st === 'string').slice(0, 10)
+            : [],
+          tip: typeof r.tip === 'string' ? r.tip.slice(0, 220) : undefined,
+          createdAt: typeof r.createdAt === 'string' ? r.createdAt : new Date().toISOString(),
+        }))
+        .filter((r) => r.id && r.title && r.ingredients.length >= 2)
+        .slice(0, 200)
+    : [];
+
   return {
     version: 1,
     profile,
@@ -319,6 +371,8 @@ export function sanitizeStoreData(raw: unknown): KaloStoreData {
     favoriteFoods,
     savedMeals,
     cachedProducts,
+    pantry,
+    customRecipes,
     ui: {
       theme,
       homeWidgets: normalizeWidgetList<HomeWidgetId>(

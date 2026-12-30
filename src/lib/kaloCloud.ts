@@ -1,7 +1,10 @@
 import type {
+  CustomRecipeData,
+  DietPreference,
   FodmapLevel,
   FodmapProfile,
   FodmapSubgroup,
+  MealType,
 } from '../types/kalo';
 import { FODMAP_SUBGROUPS, ZERO_FODMAP } from './fodmapEngine';
 
@@ -275,4 +278,83 @@ export async function analyzeDishPhoto(
   }
 
   return { items: mapAiItems(rawItems), previewDataUrl };
+}
+
+export interface PantryRecipeRequest {
+  ingredients: Array<{ id: string; name: string; kcal100: number; lfMax?: number }>;
+  meal: MealType;
+  diet: DietPreference;
+  lowFodmap: boolean;
+  targetKcal: number;
+  avoidTitles: string[];
+}
+
+/** Chiede al servizio privato di inventare una ricetta con la dispensa. I valori li ricalcola Kalo. */
+export async function generatePantryRecipe(
+  request: PantryRecipeRequest,
+  token: string
+): Promise<CustomRecipeData> {
+  let res: Response;
+  try {
+    res = await fetch(`${KALO_API_BASE}/recipe`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(request),
+    });
+  } catch {
+    throw new Error('Sei offline: per inventare una ricetta serve internet. Le ricette del ricettario funzionano anche offline.');
+  }
+
+  let body: Record<string, unknown> = {};
+  try {
+    body = (await res.json()) as Record<string, unknown>;
+  } catch {
+    // keep empty body
+  }
+
+  if (res.status === 401) throw new AccessRevokedError();
+  if (res.status === 429) {
+    throw new Error(
+      body.error === 'daily_limit'
+        ? 'Per oggi hai inventato tantissime ricette: il limite si azzera domani.'
+        : 'Il servizio è molto richiesto in questo momento. Riprova tra qualche minuto.'
+    );
+  }
+  if (res.status === 400) {
+    throw new Error('Aggiungi almeno 2 ingredienti adatti ai filtri scelti.');
+  }
+  if (!res.ok) {
+    throw new Error('Non sono riuscito a creare la ricetta. Riprova tra poco.');
+  }
+
+  const raw = body.recipe as Record<string, unknown> | undefined;
+  const ingredients = Array.isArray(raw?.ingredients)
+    ? (raw.ingredients as Array<Record<string, unknown>>)
+        .filter((i) => typeof i.id === 'string')
+        .map((i) => ({
+          foodId: String(i.id),
+          grams: Math.max(1, Math.min(600, Math.round(Number(i.grams) || 50))),
+        }))
+    : [];
+  const steps = Array.isArray(raw?.steps)
+    ? (raw.steps as unknown[]).filter((st): st is string => typeof st === 'string' && st.trim() !== '')
+    : [];
+  if (!raw || typeof raw.title !== 'string' || ingredients.length < 2 || steps.length === 0) {
+    throw new Error('Non sono riuscito a creare la ricetta. Riprova tra poco.');
+  }
+
+  return {
+    id: `mia-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    title: raw.title.trim(),
+    subtitle: typeof raw.subtitle === 'string' ? raw.subtitle.trim() : '',
+    mealTypes: [request.meal],
+    prepMinutes: Math.max(3, Math.min(180, Math.round(Number(raw.prepMinutes) || 20))),
+    ingredients,
+    steps,
+    tip: typeof raw.tip === 'string' && raw.tip.trim() ? raw.tip.trim() : undefined,
+    createdAt: new Date().toISOString(),
+  };
 }

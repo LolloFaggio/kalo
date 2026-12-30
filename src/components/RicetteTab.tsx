@@ -1,20 +1,39 @@
 import { useMemo, useState } from 'react';
 import {
+  BookmarkPlus,
   Check,
   ChefHat,
+  ChevronRight,
   Clock,
   Leaf,
+  Loader2,
   Plus,
+  RefreshCw,
+  Refrigerator,
   Search,
+  Trash2,
   Wallet,
   X,
 } from 'lucide-react';
 import type {
+  CustomRecipeData,
   LoggedFoodEntry,
   MealType,
+  PantryState,
   Recipe,
   UserProfile,
 } from '../types/kalo';
+import { FOOD_MAP } from '../data/recipeKit';
+import {
+  buildCustomRecipe,
+  enforceLowFodmapGrams,
+  lowFodmapMaxGrams,
+  matchRecipesToPantry,
+  PANTRY_STAPLE_IDS,
+  suggestedMealForNow,
+} from '../lib/pantry';
+import { AccessRevokedError, generatePantryRecipe } from '../lib/kaloCloud';
+import { PantryView } from './PantryView';
 import type { DayCalorieSummary } from '../lib/calorieEngine';
 import {
   ALL_RECIPES,
@@ -43,11 +62,26 @@ export function RicetteTab({
   profile,
   daySummary,
   onLogRecipeEntry,
+  pantry,
+  customRecipes,
+  accessToken,
+  onAccessRevoked,
+  onUpdatePantry,
+  onSaveCustomRecipe,
+  onDeleteCustomRecipe,
 }: {
   profile: UserProfile;
   daySummary: DayCalorieSummary;
   onLogRecipeEntry: (entry: LoggedFoodEntry, mealLabel: string) => void;
+  pantry: PantryState;
+  customRecipes: CustomRecipeData[];
+  accessToken: string;
+  onAccessRevoked: () => void;
+  onUpdatePantry: (next: PantryState) => void;
+  onSaveCustomRecipe: (recipe: CustomRecipeData) => void;
+  onDeleteCustomRecipe: (id: string) => void;
 }) {
+  const [view, setView] = useState<'ricettario' | 'dispensa'>('ricettario');
   const [query, setQuery] = useState('');
   const [mealFilter, setMealFilter] = useState<MealType | 'tutti'>('tutti');
   const isVeganProfile = profile.dietPreference === 'vegan';
@@ -84,18 +118,66 @@ export function RicetteTab({
   const [portionMult, setPortionMult] = useState<number>(1);
   const [targetMeal, setTargetMeal] = useState<MealType>('pranzo');
 
+  // "Cosa ho in casa": ricetta appena inventata (non ancora salvata) e stato generazione
+  const [draft, setDraft] = useState<CustomRecipeData | null>(null);
+  const [generating, setGenerating] = useState(false);
+  const [genError, setGenError] = useState('');
+  const [recentTitles, setRecentTitles] = useState<string[]>([]);
+  const [pantryMeal, setPantryMeal] = useState<MealType>(() => suggestedMealForNow());
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
   const budgetCap = Math.max(200, daySummary.remainingKcal);
+  const needsVegetarian =
+    effectiveDietFilter === 'vegetariane' || effectiveDietFilter === 'entrambe';
+  const needsLowFodmap =
+    effectiveDietFilter === 'lowfodmap' || effectiveDietFilter === 'entrambe';
+
+  const savedCustomRecipes = useMemo(
+    () =>
+      customRecipes
+        .map(buildCustomRecipe)
+        .filter((r): r is Recipe => r !== null)
+        .reverse(),
+    [customRecipes]
+  );
+  const savedIds = useMemo(() => new Set(customRecipes.map((r) => r.id)), [customRecipes]);
+
+  const dietRecipes = useMemo(
+    () =>
+      [...savedCustomRecipes, ...ALL_RECIPES].filter((rec) => {
+        if (isVeganProfile && !rec.vegan) return false;
+        if (needsVegetarian && !rec.vegetarian) return false;
+        if (needsLowFodmap && !rec.strictLowFodmap) return false;
+        return true;
+      }),
+    [savedCustomRecipes, isVeganProfile, needsVegetarian, needsLowFodmap]
+  );
+
+  const pantryMatches = useMemo(
+    () => matchRecipesToPantry(dietRecipes.filter((r) => !r.custom), pantry),
+    [dietRecipes, pantry]
+  );
+
+  // Ingredienti della dispensa utilizzabili con il filtro dieta attuale
+  const { usableIds, excludedNames } = useMemo(() => {
+    const ids = [...new Set([...pantry.items, ...(pantry.staples ? PANTRY_STAPLE_IDS : [])])];
+    const usable: string[] = [];
+    const excluded: string[] = [];
+    for (const id of ids) {
+      const food = FOOD_MAP.get(id);
+      if (!food) continue;
+      const dietOk = isVeganProfile ? food.vegan : needsVegetarian ? food.vegetarian : true;
+      const fodmapOk = !needsLowFodmap || lowFodmapMaxGrams(food) >= 5;
+      if (dietOk && fodmapOk) usable.push(id);
+      else if (pantry.items.includes(id)) excluded.push(food.name.split(/\s\(/)[0]);
+    }
+    return { usableIds: usable, excludedNames: excluded };
+  }, [pantry, isVeganProfile, needsVegetarian, needsLowFodmap]);
+  const usablePantryCount = usableIds.filter((id) => pantry.items.includes(id)).length;
 
   const filteredRecipes = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const needsVegetarian =
-      effectiveDietFilter === 'vegetariane' || effectiveDietFilter === 'entrambe';
-    const needsLowFodmap =
-      effectiveDietFilter === 'lowfodmap' || effectiveDietFilter === 'entrambe';
-    return ALL_RECIPES.filter((rec) => {
-      if (isVeganProfile && !rec.vegan) return false;
-      if (needsVegetarian && !rec.vegetarian) return false;
-      if (needsLowFodmap && !rec.strictLowFodmap) return false;
+    return dietRecipes.filter((rec) => {
       if (mealFilter !== 'tutti' && !rec.mealTypes.includes(mealFilter)) {
         return false;
       }
@@ -113,23 +195,109 @@ export function RicetteTab({
 
       return true;
     });
-  }, [
-    query,
-    mealFilter,
-    effectiveDietFilter,
-    isVeganProfile,
-    onlyQuick,
-    withinTodayBudget,
-    budgetCap,
-  ]);
+  }, [query, mealFilter, dietRecipes, onlyQuick, withinTodayBudget, budgetCap]);
 
-  const openRecipeDetail = (recipe: Recipe) => {
+  const openRecipeDetail = (recipe: Recipe, meal?: MealType) => {
     setActiveRecipe(recipe);
     setPortionMult(1);
+    setConfirmDeleteId(null);
     setTargetMeal(
-      mealFilter !== 'tutti' ? mealFilter : recipe.mealTypes[0] ?? 'pranzo'
+      meal ?? (mealFilter !== 'tutti' ? mealFilter : recipe.mealTypes[0] ?? 'pranzo')
     );
   };
+
+  const generateFromPantry = async () => {
+    if (generating) return;
+    if (usablePantryCount < 2) {
+      setGenError('Aggiungi almeno 2 ingredienti adatti ai filtri scelti.');
+      return;
+    }
+    setGenerating(true);
+    setGenError('');
+    const remaining = daySummary.remainingKcal;
+    const [minK, maxK] =
+      pantryMeal === 'spuntini'
+        ? [150, 300]
+        : pantryMeal === 'colazione'
+          ? [250, 450]
+          : [350, 750];
+    const targetKcal = Math.round(Math.min(maxK, Math.max(minK, remaining)));
+    try {
+      const raw = await generatePantryRecipe(
+        {
+          ingredients: usableIds.map((id) => {
+            const food = FOOD_MAP.get(id)!;
+            return {
+              id,
+              name: food.name,
+              kcal100: food.kcalPer100g,
+              lfMax: needsLowFodmap ? lowFodmapMaxGrams(food) : undefined,
+            };
+          }),
+          meal: pantryMeal,
+          diet: isVeganProfile ? 'vegan' : needsVegetarian ? 'vegetarian' : 'omnivore',
+          lowFodmap: needsLowFodmap,
+          targetKcal,
+          avoidTitles: recentTitles,
+        },
+        accessToken
+      );
+      const data = needsLowFodmap ? enforceLowFodmapGrams(raw) : raw;
+      const built = buildCustomRecipe(data);
+      if (!built) throw new Error('Non sono riuscito a creare la ricetta. Riprova tra poco.');
+      setDraft(data);
+      setRecentTitles((prev) => [data.title, ...prev].slice(0, 6));
+      openRecipeDetail(built, pantryMeal);
+    } catch (err) {
+      if (err instanceof AccessRevokedError) {
+        onAccessRevoked();
+        return;
+      }
+      setGenError(err instanceof Error ? err.message : 'Non sono riuscito a creare la ricetta.');
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const isDraftOpen = !!activeRecipe && !!draft && activeRecipe.id === draft.id && !savedIds.has(draft.id);
+  const isSavedCustomOpen = !!activeRecipe && savedIds.has(activeRecipe.id);
+
+  const dietControl = (
+    <div className="space-y-1.5">
+      <div
+        role="radiogroup"
+        aria-label="Tipo di ricette"
+        className="flex gap-1 rounded-2xl bg-subtle p-1"
+      >
+        {dietOptions.map(([value, label]) => {
+          const selected = effectiveDietFilter === value;
+          return (
+            <button
+              key={value}
+              id={`diet-filter-${value}`}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              onClick={() => setDietFilter(value)}
+              className={`flex-auto whitespace-nowrap rounded-xl px-2 py-2 text-xs font-semibold transition-all ${
+                selected
+                  ? value === 'tutte'
+                    ? 'bg-card text-ink shadow-2xs'
+                    : 'bg-sage text-white shadow-2xs'
+                  : 'text-muted hover:text-ink'
+              }`}
+            >
+              {label}
+            </button>
+          );
+        })}
+      </div>
+      <p className="flex items-center gap-1.5 px-1 text-[11px] text-muted">
+        <Leaf className="h-3 w-3 shrink-0 text-sage" />
+        <span>{dietHint}</span>
+      </p>
+    </div>
+  );
 
   const activeScaled = activeRecipe
     ? computeScaledRecipe(activeRecipe, portionMult)
@@ -137,6 +305,25 @@ export function RicetteTab({
 
   return (
     <div className="space-y-4 pb-6">
+      {view === 'dispensa' ? (
+        <PantryView
+          pantry={pantry}
+          veganOnly={isVeganProfile}
+          dietControl={dietControl}
+          matches={pantryMatches}
+          excludedNames={excludedNames}
+          usableCount={usablePantryCount}
+          meal={pantryMeal}
+          generating={generating}
+          error={genError}
+          onBack={() => setView('ricettario')}
+          onUpdatePantry={onUpdatePantry}
+          onSetMeal={setPantryMeal}
+          onGenerate={generateFromPantry}
+          onOpenRecipe={(r) => openRecipeDetail(r, pantryMeal)}
+        />
+      ) : (
+      <>
       <div className="pt-1">
         <h1 className="font-editorial text-2xl font-semibold text-ink">
           Ricettario
@@ -146,6 +333,33 @@ export function RicetteTab({
           pronti da aggiungere in 1 tocco
         </p>
       </div>
+
+      {/* Cosa ho in casa */}
+      <button
+        id="open-pantry-btn"
+        type="button"
+        onClick={() => {
+          setView('dispensa');
+          setGenError('');
+          window.scrollTo({ top: 0 });
+        }}
+        className="cozy-card w-full p-4 flex items-center gap-3 text-left hover:border-line-strong transition-colors"
+      >
+        <span className="h-11 w-11 rounded-2xl bg-terracotta-soft text-terracotta flex items-center justify-center shrink-0">
+          <Refrigerator className="h-5 w-5" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block font-editorial text-base font-semibold text-ink">
+            Cosa ho in casa?
+          </span>
+          <span className="block text-xs text-muted">
+            {pantry.items.length > 0
+              ? `${pantry.items.length} ${pantry.items.length === 1 ? 'ingrediente' : 'ingredienti'} in dispensa · ricette su misura`
+              : 'Dimmi cosa hai: ti dico cosa cucinare o ne invento una'}
+          </span>
+        </span>
+        <ChevronRight className="h-4 w-4 text-muted shrink-0" />
+      </button>
 
       {/* Search Bar */}
       <div className="relative">
@@ -171,40 +385,7 @@ export function RicetteTab({
       </div>
 
       {/* Diet Filter */}
-      <div className="space-y-1.5">
-        <div
-          role="radiogroup"
-          aria-label="Tipo di ricette"
-          className="flex gap-1 rounded-2xl bg-subtle p-1"
-        >
-          {dietOptions.map(([value, label]) => {
-            const selected = effectiveDietFilter === value;
-            return (
-              <button
-                key={value}
-                id={`diet-filter-${value}`}
-                type="button"
-                role="radio"
-                aria-checked={selected}
-                onClick={() => setDietFilter(value)}
-                className={`flex-auto whitespace-nowrap rounded-xl px-2 py-2 text-xs font-semibold transition-all ${
-                  selected
-                    ? value === 'tutte'
-                      ? 'bg-card text-ink shadow-2xs'
-                      : 'bg-sage text-white shadow-2xs'
-                    : 'text-muted hover:text-ink'
-                }`}
-              >
-                {label}
-              </button>
-            );
-          })}
-        </div>
-        <p className="flex items-center gap-1.5 px-1 text-[11px] text-muted">
-          <Leaf className="h-3 w-3 shrink-0 text-sage" />
-          <span>{dietHint}</span>
-        </p>
-      </div>
+      {dietControl}
 
       {/* Meal Tabs */}
       <div className="flex gap-1.5 overflow-x-auto no-scrollbar">
@@ -322,6 +503,11 @@ export function RicetteTab({
                           rec.strictLowFodmap ? 'Low-FODMAP' : undefined
                         }
                       />
+                      {rec.custom && (
+                        <span className="rounded-full bg-terracotta-soft px-2 py-0.5 text-[11px] font-medium text-terracotta">
+                          Creata da te
+                        </span>
+                      )}
                       {rec.vegetarian && (
                         <span className="rounded-full bg-subtle px-2 py-0.5 text-[11px] font-medium text-muted">
                           {rec.vegan ? 'Vegana' : 'Vegetariana'}
@@ -378,6 +564,9 @@ export function RicetteTab({
             );
           })}
         </div>
+      )}
+
+      </>
       )}
 
       {/* RECIPE DETAIL BOTTOM SHEET */}
@@ -513,6 +702,67 @@ export function RicetteTab({
                   {activeRecipe.fodmapNote}
                 </p>
               </div>
+
+              {/* Ricetta inventata: salva o chiedi un'altra idea */}
+              {isDraftOpen && draft && (
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    id="save-custom-recipe-btn"
+                    type="button"
+                    onClick={() => onSaveCustomRecipe(draft)}
+                    className="flex items-center justify-center gap-1.5 rounded-2xl bg-sage-soft border border-sage/30 py-2.5 text-xs font-semibold text-ink"
+                  >
+                    <BookmarkPlus className="h-4 w-4 text-sage" />
+                    <span>Salva nel ricettario</span>
+                  </button>
+                  <button
+                    id="regenerate-recipe-btn"
+                    type="button"
+                    disabled={generating}
+                    onClick={generateFromPantry}
+                    className="flex items-center justify-center gap-1.5 rounded-2xl bg-subtle border border-line py-2.5 text-xs font-semibold text-ink disabled:opacity-60"
+                  >
+                    {generating ? (
+                      <Loader2 className="h-4 w-4 animate-spin text-terracotta" />
+                    ) : (
+                      <RefreshCw className="h-4 w-4 text-terracotta" />
+                    )}
+                    <span>{generating ? 'Ci penso…' : 'Un’altra idea'}</span>
+                  </button>
+                  {genError && (
+                    <p role="alert" className="col-span-2 rounded-2xl bg-rust-soft px-3 py-2 text-xs text-ink">
+                      {genError}
+                    </p>
+                  )}
+                </div>
+              )}
+              {isSavedCustomOpen && activeRecipe && (
+                <button
+                  id="delete-custom-recipe-btn"
+                  type="button"
+                  onClick={() => {
+                    if (confirmDeleteId === activeRecipe.id) {
+                      onDeleteCustomRecipe(activeRecipe.id);
+                      setActiveRecipe(null);
+                      setConfirmDeleteId(null);
+                    } else {
+                      setConfirmDeleteId(activeRecipe.id);
+                    }
+                  }}
+                  className={`w-full flex items-center justify-center gap-1.5 rounded-2xl border py-2.5 text-xs font-semibold ${
+                    confirmDeleteId === activeRecipe.id
+                      ? 'bg-rust text-white border-rust'
+                      : 'bg-subtle text-muted border-line'
+                  }`}
+                >
+                  <Trash2 className="h-4 w-4" />
+                  <span>
+                    {confirmDeleteId === activeRecipe.id
+                      ? 'Tocca di nuovo per rimuoverla'
+                      : 'Rimuovi dal ricettario'}
+                  </span>
+                </button>
+              )}
 
               {/* Add to Today's Meal */}
               <div className="pt-2 space-y-2">

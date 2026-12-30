@@ -3,6 +3,7 @@
  *
  * - POST /unlock   { pin, label? }           -> { token }
  * - POST /analyze  { image (base64 jpeg) }    -> { items: [...] }   (Bearer token)
+ * - POST /recipe   { ingredients, meal, ... } -> { recipe: {...} }  (Bearer token)
  * - GET  /session                             -> { ok: true }       (Bearer token)
  *
  * Secrets (never committed): KALO_PIN, TOKEN_SECRET
@@ -21,6 +22,16 @@ const MAX_FAILED_PER_WINDOW = 5;
 const FAILED_WINDOW_MS = 15 * 60 * 1000;
 const MAX_ANALYSES_PER_DAY = 30;
 const MAX_IMAGE_B64_CHARS = 2_800_000; // ~2 MB jpeg
+const MAX_RECIPES_PER_DAY = 40;
+const MAX_PANTRY_ITEMS = 40;
+
+const TEXT_MODELS = [
+  '@cf/qwen/qwen3.8-27b',
+  '@cf/meta/llama-4-scout-17b-16e-instruct',
+  '@cf/mistralai/mistral-small-3.1-24b-instruct',
+];
+
+const MEAL_NAMES = { colazione: 'colazione', pranzo: 'pranzo', cena: 'cena', spuntini: 'spuntino' };
 
 const VISION_MODELS = [
   '@cf/qwen/qwen3.8-27b',
@@ -292,6 +303,151 @@ async function handleAnalyze(request, env, origin) {
   return json({ items }, 200, origin);
 }
 
+function cleanText(v, max) {
+  return typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, max) : '';
+}
+
+function buildRecipePrompt({ ingredients, meal, diet, lowFodmap, targetKcal, avoidTitles }) {
+  const list = ingredients
+    .map((i) => {
+      const parts = [`- id "${i.id}": ${i.name} (${i.kcal100} kcal/100g)`];
+      if (lowFodmap && typeof i.lfMax === 'number') {
+        parts.push(i.lfMax < 5 ? ' — NON usarlo (alto FODMAP)' : ` — max ${i.lfMax}g per restare Low-FODMAP`);
+      }
+      return parts.join('');
+    })
+    .join('\n');
+  const dietRule =
+    diet === 'vegan'
+      ? 'La ricetta deve essere VEGANA.'
+      : diet === 'vegetarian'
+        ? 'La ricetta deve essere VEGETARIANA (niente carne né pesce).'
+        : 'Va bene qualsiasi dieta.';
+  const fodmapRule = lowFodmap
+    ? 'La ricetta deve essere LOW-FODMAP (protocollo Monash): rispetta i grammi massimi indicati e non usare ingredienti segnati come da evitare.'
+    : 'Nessun vincolo FODMAP.';
+  const avoid = avoidTitles.length ? `Proponi qualcosa di DIVERSO da: ${avoidTitles.join('; ')}.` : '';
+  return `Sei uno chef italiano di cucina casalinga, sano e concreto. Crea UNA ricetta per 1 persona per ${MEAL_NAMES[meal] || 'pranzo'} usando SOLO ingredienti di questa dispensa (oltre ad acqua e sale, sempre disponibili):
+${list}
+
+Regole:
+- ${dietRule}
+- ${fodmapRule}
+- Obiettivo circa ${targetKcal} kcal per la porzione (tolleranza ±20%): scegli i grammi di conseguenza.
+- Usa da 2 a 8 ingredienti che stiano bene insieme: non serve usarli tutti.
+- Piatto reale e gustoso, nome italiano invitante. Passi brevi e chiari (2-6), tono caldo.
+- ${avoid}
+Rispondi SOLO con JSON valido, senza markdown:
+{"title":"...","subtitle":"frase breve","prepMinutes":20,"ingredients":[{"id":"id-esatto-dalla-lista","grams":80}],"steps":["..."],"tip":"consiglio breve opzionale"}`;
+}
+
+function sanitizeRecipe(parsed, allowedIds) {
+  if (!parsed || typeof parsed !== 'object') return null;
+  const seen = new Set();
+  const ingredients = [];
+  for (const it of Array.isArray(parsed.ingredients) ? parsed.ingredients : []) {
+    const id = typeof it?.id === 'string' ? it.id.trim() : '';
+    if (!allowedIds.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    ingredients.push({ id, grams: Math.round(num(it?.grams, 1, 600, 50)) });
+    if (ingredients.length >= 10) break;
+  }
+  const steps = (Array.isArray(parsed.steps) ? parsed.steps : [])
+    .map((s) => cleanText(s, 320))
+    .filter(Boolean)
+    .slice(0, 8);
+  const title = cleanText(parsed.title, 70);
+  if (ingredients.length < 2 || steps.length < 1 || !title) return null;
+  return {
+    title,
+    subtitle: cleanText(parsed.subtitle, 110),
+    prepMinutes: Math.round(num(parsed.prepMinutes, 3, 180, 20)),
+    ingredients,
+    steps,
+    tip: cleanText(parsed.tip, 200),
+  };
+}
+
+async function handleRecipe(request, env, origin) {
+  const deviceId = await verifyToken(env, request);
+  if (!deviceId) return json({ error: 'locked' }, 401, origin);
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'bad_request' }, 400, origin);
+  }
+
+  const ingredients = [];
+  const allowedIds = new Set();
+  for (const it of Array.isArray(body?.ingredients) ? body.ingredients.slice(0, MAX_PANTRY_ITEMS) : []) {
+    const id = typeof it?.id === 'string' ? it.id.trim() : '';
+    const name = cleanText(it?.name, 90);
+    if (!/^[a-z0-9-]{2,64}$/.test(id) || !name || allowedIds.has(id)) continue;
+    allowedIds.add(id);
+    const lfMax = Number(it?.lfMax);
+    ingredients.push({
+      id,
+      name,
+      kcal100: Math.round(num(it?.kcal100, 0, 950, 100)),
+      lfMax: Number.isFinite(lfMax) ? Math.round(Math.max(0, Math.min(600, lfMax))) : undefined,
+    });
+  }
+  if (ingredients.length < 2) return json({ error: 'too_few' }, 400, origin);
+
+  const meal = MEAL_NAMES[body?.meal] ? body.meal : 'pranzo';
+  const diet = body?.diet === 'vegan' || body?.diet === 'vegetarian' ? body.diet : 'omnivore';
+  const lowFodmap = body?.lowFodmap === true;
+  const targetKcal = Math.round(num(body?.targetKcal, 120, 1200, 550));
+  const avoidTitles = (Array.isArray(body?.avoidTitles) ? body.avoidTitles : [])
+    .map((t) => cleanText(t, 70))
+    .filter(Boolean)
+    .slice(0, 6);
+
+  const day = `recipe:${new Date().toISOString().slice(0, 10)}`;
+  const usage = await env.DB.prepare('SELECT count FROM usage WHERE device = ?1 AND day = ?2')
+    .bind(deviceId, day)
+    .first();
+  if (Number(usage?.count || 0) >= MAX_RECIPES_PER_DAY) {
+    return json({ error: 'daily_limit' }, 429, origin);
+  }
+
+  const prompt = buildRecipePrompt({ ingredients, meal, diet, lowFodmap, targetKcal, avoidTitles });
+  let recipe = null;
+  let lastError = '';
+  for (const model of TEXT_MODELS) {
+    try {
+      const input = {
+        messages: [{ role: 'user', content: prompt }],
+        max_tokens: 1400,
+        temperature: avoidTitles.length ? 0.9 : 0.7,
+      };
+      if (model.includes('qwen')) input.chat_template_kwargs = { enable_thinking: false };
+      const result = await env.AI.run(model, input);
+      recipe = sanitizeRecipe(extractJson(readModelText(result)), allowedIds);
+      if (recipe) break;
+      lastError = 'unreadable';
+    } catch (err) {
+      lastError = String(err?.message || err);
+    }
+  }
+
+  if (!recipe) {
+    const quota = /quota|limit|exceed|neurons|429/i.test(lastError);
+    return json({ error: quota ? 'ai_quota' : 'ai_failed' }, quota ? 429 : 502, origin);
+  }
+
+  await env.DB.batch([
+    env.DB.prepare(
+      'INSERT INTO usage (device, day, count) VALUES (?1, ?2, 1) ON CONFLICT(device, day) DO UPDATE SET count = count + 1'
+    ).bind(deviceId, day),
+    env.DB.prepare('UPDATE devices SET last_seen = ?1 WHERE id = ?2').bind(Date.now(), deviceId),
+  ]);
+
+  return json({ recipe }, 200, origin);
+}
+
 export default {
   async fetch(request, env) {
     const origin = request.headers.get('Origin') || '';
@@ -307,6 +463,9 @@ export default {
       }
       if (url.pathname === '/analyze' && request.method === 'POST') {
         return await handleAnalyze(request, env, origin);
+      }
+      if (url.pathname === '/recipe' && request.method === 'POST') {
+        return await handleRecipe(request, env, origin);
       }
       if (url.pathname === '/session' && request.method === 'GET') {
         const deviceId = await verifyToken(env, request);

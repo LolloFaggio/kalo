@@ -186,6 +186,28 @@ export interface Recipe {
   steps: string[];
   fodmapNote: string;
   tags: string[];
+  /** Ricetta creata dall'utente con "Cosa ho in casa" (generata o salvata). */
+  custom?: boolean;
+}
+
+/** Ricetta creata da "Cosa ho in casa": salvata compatta, i valori si ricalcolano dal database. */
+export interface CustomRecipeData {
+  id: string;
+  title: string;
+  subtitle: string;
+  mealTypes: MealType[];
+  prepMinutes: number;
+  ingredients: Array<{ foodId: string; grams: number }>;
+  steps: string[];
+  tip?: string;
+  createdAt: string;
+}
+
+export interface PantryState {
+  /** ID degli alimenti del database che hai in casa. */
+  items: string[];
+  /** Hai le basi: olio, pepe, erbe, limone. */
+  staples: boolean;
 }
 
 export interface StepRecord {
@@ -240,6 +262,8 @@ export interface KaloStoreData {
   favoriteFoods: FavoriteFood[];
   savedMeals: SavedMeal[];
   cachedProducts: PackagedFoodProduct[];
+  pantry: PantryState;
+  customRecipes: CustomRecipeData[];
   ui: UIConfig;
 }
 
