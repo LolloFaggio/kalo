@@ -1,0 +1,320 @@
+/**
+ * Kalo private API (Cloudflare Worker)
+ *
+ * - POST /unlock   { pin, label? }           -> { token }
+ * - POST /analyze  { image (base64 jpeg) }    -> { items: [...] }   (Bearer token)
+ * - GET  /session                             -> { ok: true }       (Bearer token)
+ *
+ * Secrets (never committed): KALO_PIN, TOKEN_SECRET
+ * Bindings: DB (D1), AI (Workers AI)
+ */
+
+const ALLOWED_ORIGINS = new Set([
+  'https://lollofaggio.github.io',
+  'http://localhost:4173',
+  'http://127.0.0.1:4173',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+]);
+
+const MAX_FAILED_PER_WINDOW = 5;
+const FAILED_WINDOW_MS = 15 * 60 * 1000;
+const MAX_ANALYSES_PER_DAY = 30;
+const MAX_IMAGE_B64_CHARS = 2_800_000; // ~2 MB jpeg
+
+const VISION_MODELS = [
+  '@cf/qwen/qwen3.8-27b',
+  '@cf/meta/llama-4-scout-17b-16e-instruct',
+  '@cf/mistralai/mistral-small-3.1-24b-instruct',
+];
+
+const SUBGROUPS = ['fructans', 'gos', 'lactose', 'fructose', 'sorbitol', 'mannitol'];
+const SUBGROUP_ALIASES = {
+  fructans: 'fructans', fruttani: 'fructans', fructani: 'fructans', fructan: 'fructans', fos: 'fructans',
+  gos: 'gos', galattani: 'gos', galattooligosaccaridi: 'gos', galactans: 'gos', 'galatto-oligosaccaridi': 'gos',
+  lactose: 'lactose', lattosio: 'lactose',
+  fructose: 'fructose', fruttosio: 'fructose', 'fruttosio in eccesso': 'fructose', 'excess fructose': 'fructose',
+  sorbitol: 'sorbitol', sorbitolo: 'sorbitol',
+  mannitol: 'mannitol', mannitolo: 'mannitol',
+};
+
+const PROMPT = `Sei un nutrizionista italiano esperto di cucina mediterranea, vegetariana e protocollo Low-FODMAP (Monash).
+Analizza la foto del piatto e rispondi SOLO con un oggetto JSON valido, senza testo extra né markdown:
+{"items":[{"name":"Nome in italiano","grams":150,"kcal":240,"protein":8.5,"carbs":35.0,"fat":7.0,"fodmapLevel":"low","fodmapSubgroups":[],"fodmapNote":"Nota breve e gentile"}]}
+Regole:
+- Scomponi il piatto in 1-5 componenti principali visibili (condimenti evidenti inclusi, es. olio).
+- Stima grammi realistici della porzione fotografata e valori nutrizionali coerenti con quei grammi.
+- fodmapLevel: solo "low", "moderate" o "high" per quella porzione.
+- fodmapSubgroups: usa SOLO queste chiavi inglesi: "fructans","gos","lactose","fructose","sorbitol","mannitol". Array vuoto se low.
+- fodmapNote: max 140 caratteri, tono caldo e mai colpevolizzante.
+- Se la foto non contiene cibo rispondi {"items":[]}.`;
+
+function corsHeaders(origin) {
+  const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://lollofaggio.github.io';
+  return {
+    'Access-Control-Allow-Origin': allowed,
+    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Max-Age': '86400',
+    Vary: 'Origin',
+  };
+}
+
+function json(body, status, origin) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...corsHeaders(origin),
+    },
+  });
+}
+
+const enc = new TextEncoder();
+
+function b64url(bytes) {
+  let bin = '';
+  const arr = new Uint8Array(bytes);
+  for (let i = 0; i < arr.length; i += 1) bin += String.fromCharCode(arr[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function hmacKey(env) {
+  // PIN is part of the key: changing the PIN instantly logs out every device.
+  return crypto.subtle.importKey(
+    'raw',
+    enc.encode(`${env.TOKEN_SECRET}::${env.KALO_PIN}`),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+}
+
+async function sign(env, payload) {
+  const key = await hmacKey(env);
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(payload));
+  return b64url(sig);
+}
+
+function timingSafeEqual(a, b) {
+  const ab = enc.encode(a);
+  const bb = enc.encode(b);
+  let diff = ab.length ^ bb.length;
+  const len = Math.max(ab.length, bb.length);
+  for (let i = 0; i < len; i += 1) diff |= (ab[i] ?? 0) ^ (bb[i] ?? 0);
+  return diff === 0;
+}
+
+async function issueToken(env, deviceId) {
+  const payload = `${deviceId}.${Date.now()}`;
+  return `${payload}.${await sign(env, payload)}`;
+}
+
+async function verifyToken(env, request) {
+  const auth = request.headers.get('Authorization') || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [deviceId, iat, sig] = parts;
+  if (!/^[a-zA-Z0-9-]{8,64}$/.test(deviceId) || !/^\d{10,16}$/.test(iat)) return null;
+  const expected = await sign(env, `${deviceId}.${iat}`);
+  return timingSafeEqual(sig, expected) ? deviceId : null;
+}
+
+function clientIp(request) {
+  return request.headers.get('CF-Connecting-IP') || 'unknown';
+}
+
+async function handleUnlock(request, env, origin) {
+  const ip = clientIp(request);
+  const now = Date.now();
+  const since = now - FAILED_WINDOW_MS;
+
+  const row = await env.DB.prepare('SELECT COUNT(*) AS n, MIN(ts) AS first FROM attempts WHERE ip = ?1 AND ts > ?2')
+    .bind(ip, since)
+    .first();
+  const failed = Number(row?.n || 0);
+  if (failed >= MAX_FAILED_PER_WINDOW) {
+    const retryMs = Math.max(0, Number(row.first) + FAILED_WINDOW_MS - now);
+    return json({ error: 'too_many', retryAfterMin: Math.max(1, Math.ceil(retryMs / 60000)) }, 429, origin);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'bad_request' }, 400, origin);
+  }
+  const pin = typeof body?.pin === 'string' ? body.pin.trim() : '';
+  const label = typeof body?.label === 'string' ? body.label.slice(0, 80) : '';
+
+  if (!pin || !timingSafeEqual(pin, String(env.KALO_PIN).trim())) {
+    await env.DB.prepare('INSERT INTO attempts (ip, ts) VALUES (?1, ?2)').bind(ip, now).run();
+    // Opportunistic cleanup of old attempts
+    await env.DB.prepare('DELETE FROM attempts WHERE ts < ?1').bind(now - 24 * 60 * 60 * 1000).run();
+    const left = Math.max(0, MAX_FAILED_PER_WINDOW - failed - 1);
+    return json({ error: 'wrong_pin', attemptsLeft: left }, 401, origin);
+  }
+
+  await env.DB.prepare('DELETE FROM attempts WHERE ip = ?1').bind(ip).run();
+  const deviceId = crypto.randomUUID();
+  await env.DB.prepare('INSERT INTO devices (id, label, created_at, last_seen) VALUES (?1, ?2, ?3, ?3)')
+    .bind(deviceId, label, now)
+    .run();
+  return json({ token: await issueToken(env, deviceId) }, 200, origin);
+}
+
+function normalizeSubgroups(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = new Set();
+  for (const s of raw) {
+    if (typeof s !== 'string') continue;
+    const key = SUBGROUP_ALIASES[s.trim().toLowerCase()];
+    if (key && SUBGROUPS.includes(key)) out.add(key);
+  }
+  return [...out];
+}
+
+function extractJson(text) {
+  if (typeof text !== 'string') return null;
+  let cleaned = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start === -1 || end <= start) return null;
+  try {
+    return JSON.parse(cleaned.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+}
+
+function readModelText(result) {
+  if (!result) return '';
+  if (typeof result === 'string') return result;
+  if (typeof result.response === 'string') return result.response;
+  if (result.response && typeof result.response === 'object') return JSON.stringify(result.response);
+  const content = result.choices?.[0]?.message?.content;
+  if (typeof content === 'string') return content;
+  return '';
+}
+
+function num(v, min, max, fallback) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function sanitizeItems(parsed) {
+  const raw = Array.isArray(parsed?.items) ? parsed.items : [];
+  return raw.slice(0, 6).map((it, idx) => {
+    const level = it?.fodmapLevel === 'high' || it?.fodmapLevel === 'moderate' ? it.fodmapLevel : 'low';
+    return {
+      name: typeof it?.name === 'string' && it.name.trim() ? it.name.trim().slice(0, 80) : `Pietanza ${idx + 1}`,
+      grams: Math.round(num(it?.grams, 5, 1500, 100)),
+      kcal: Math.round(num(it?.kcal, 0, 4000, 120)),
+      protein: Math.round(num(it?.protein, 0, 300, 0) * 10) / 10,
+      carbs: Math.round(num(it?.carbs, 0, 500, 0) * 10) / 10,
+      fat: Math.round(num(it?.fat, 0, 300, 0) * 10) / 10,
+      fodmapLevel: level,
+      fodmapSubgroups: normalizeSubgroups(it?.fodmapSubgroups),
+      fodmapNote: typeof it?.fodmapNote === 'string' ? it.fodmapNote.trim().slice(0, 200) : '',
+    };
+  });
+}
+
+async function handleAnalyze(request, env, origin) {
+  const deviceId = await verifyToken(env, request);
+  if (!deviceId) return json({ error: 'locked' }, 401, origin);
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'bad_request' }, 400, origin);
+  }
+  const image = typeof body?.image === 'string' ? body.image.replace(/^data:image\/\w+;base64,/, '') : '';
+  if (!image || image.length > MAX_IMAGE_B64_CHARS || !/^[A-Za-z0-9+/=]+$/.test(image.slice(0, 200))) {
+    return json({ error: 'bad_image' }, 400, origin);
+  }
+
+  const day = new Date().toISOString().slice(0, 10);
+  const usage = await env.DB.prepare('SELECT count FROM usage WHERE device = ?1 AND day = ?2')
+    .bind(deviceId, day)
+    .first();
+  if (Number(usage?.count || 0) >= MAX_ANALYSES_PER_DAY) {
+    return json({ error: 'daily_limit' }, 429, origin);
+  }
+
+  const messages = [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: PROMPT },
+        { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${image}` } },
+      ],
+    },
+  ];
+
+  let items = null;
+  let lastError = '';
+  for (const model of VISION_MODELS) {
+    try {
+      const input = { messages, max_tokens: 1200, temperature: 0.2 };
+      // Qwen: skip the hidden "thinking" phase -> ~2x faster and cheaper, same JSON quality.
+      if (model.includes('qwen')) input.chat_template_kwargs = { enable_thinking: false };
+      const result = await env.AI.run(model, input);
+      const parsed = extractJson(readModelText(result));
+      if (parsed) {
+        items = sanitizeItems(parsed);
+        break;
+      }
+      lastError = 'unreadable';
+    } catch (err) {
+      lastError = String(err?.message || err);
+    }
+  }
+
+  if (items === null) {
+    const quota = /quota|limit|exceed|neurons|429/i.test(lastError);
+    return json({ error: quota ? 'ai_quota' : 'ai_failed' }, quota ? 429 : 502, origin);
+  }
+
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare(
+      'INSERT INTO usage (device, day, count) VALUES (?1, ?2, 1) ON CONFLICT(device, day) DO UPDATE SET count = count + 1'
+    ).bind(deviceId, day),
+    env.DB.prepare('UPDATE devices SET last_seen = ?1 WHERE id = ?2').bind(now, deviceId),
+  ]);
+
+  return json({ items }, 200, origin);
+}
+
+export default {
+  async fetch(request, env) {
+    const origin = request.headers.get('Origin') || '';
+    const url = new URL(request.url);
+
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: corsHeaders(origin) });
+    }
+
+    try {
+      if (url.pathname === '/unlock' && request.method === 'POST') {
+        return await handleUnlock(request, env, origin);
+      }
+      if (url.pathname === '/analyze' && request.method === 'POST') {
+        return await handleAnalyze(request, env, origin);
+      }
+      if (url.pathname === '/session' && request.method === 'GET') {
+        const deviceId = await verifyToken(env, request);
+        return deviceId ? json({ ok: true }, 200, origin) : json({ error: 'locked' }, 401, origin);
+      }
+      return json({ error: 'not_found' }, 404, origin);
+    } catch {
+      return json({ error: 'server_error' }, 500, origin);
+    }
+  },
+};

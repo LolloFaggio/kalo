@@ -1,0 +1,17 @@
+name = "kalo-api"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+account_id = "c94e8ff6a0ffe8796d1e20959cbd7ed1"
+workers_dev = true
+
+[ai]
+binding = "AI"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "kalo-db"
+database_id = "9170ec58-bfeb-453e-ad02-98cd83cc2149"
+
+# Secrets (set with `wrangler secret put`, never committed):
+#   KALO_PIN      -> PIN di sblocco condiviso
+#   TOKEN_SECRET  -> chiave casuale per firmare i token dispositivo

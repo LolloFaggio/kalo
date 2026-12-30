@@ -1,15 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  Camera,
-  Check,
   Download,
   Footprints,
-  KeyRound,
-  Loader2,
+  Leaf,
+  Lock,
   Moon,
+  ShieldCheck,
   Sparkles,
   Sun,
-  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -22,50 +20,35 @@ import type {
 } from '../types/kalo';
 import { ACTIVITY_LABELS, calculateBMR } from '../lib/calorieEngine';
 import { formatItalianInt } from '../lib/dateUtils';
-import { verifyGeminiApiKey } from '../lib/geminiVision';
 
 export function SettingsSheet({
   isOpen,
-  focusAiSection,
   storeData,
-  demoActive,
-  geminiApiKey,
   onClose,
   onUpdateProfile,
   onSetTheme,
-  onSaveGeminiKey,
   onOpenHealthGuide,
   onExportBackup,
   onImportBackupFile,
-  onToggleDemoMode,
+  onLockDevice,
 }: {
   isOpen: boolean;
-  focusAiSection: boolean;
   storeData: KaloStoreData;
-  demoActive: boolean;
-  geminiApiKey: string;
   onClose: () => void;
   onUpdateProfile: (patch: Partial<UserProfile>) => void;
   onSetTheme: (theme: ThemePreference) => void;
-  onSaveGeminiKey: (key: string) => void;
   onOpenHealthGuide: () => void;
   onExportBackup: () => void;
   onImportBackupFile: (file: File) => void;
-  onToggleDemoMode: (enabled: boolean) => void;
+  onLockDevice: () => void;
 }) {
   const { profile, ui } = storeData;
 
   const [age, setAge] = useState(String(profile.age));
   const [weightKg, setWeightKg] = useState(String(profile.weightKg));
   const [heightCm, setHeightCm] = useState(String(profile.heightCm));
-  const [keyDraft, setKeyDraft] = useState(geminiApiKey);
-  const [verifyingKey, setVerifyingKey] = useState(false);
-  const [keyStatus, setKeyStatus] = useState<{
-    ok: boolean;
-    text: string;
-  } | null>(null);
+  const [confirmLock, setConfirmLock] = useState(false);
 
-  const aiSectionRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -73,22 +56,9 @@ export function SettingsSheet({
       setAge(String(profile.age));
       setWeightKg(String(profile.weightKg));
       setHeightCm(String(profile.heightCm));
-      setKeyDraft(geminiApiKey);
-      setKeyStatus(null);
-      if (focusAiSection) {
-        window.setTimeout(() => {
-          aiSectionRef.current?.scrollIntoView({ behavior: 'smooth' });
-        }, 120);
-      }
+      setConfirmLock(false);
     }
-  }, [
-    isOpen,
-    profile.age,
-    profile.weightKg,
-    profile.heightCm,
-    geminiApiKey,
-    focusAiSection,
-  ]);
+  }, [isOpen, profile.age, profile.weightKg, profile.heightCm]);
 
   if (!isOpen) return null;
 
@@ -109,24 +79,6 @@ export function SettingsSheet({
         Math.max(125, Math.round(Number(heightCm) || profile.heightCm))
       ),
     });
-  };
-
-  const handleVerifyAndSaveKey = async () => {
-    const trimmed = keyDraft.trim();
-    if (!trimmed) return;
-    setVerifyingKey(true);
-    setKeyStatus(null);
-    const res = await verifyGeminiApiKey(trimmed);
-    setVerifyingKey(false);
-    if (res.ok) {
-      onSaveGeminiKey(trimmed);
-    } else {
-      // Still allow local save if offline, or report invalid key clearly
-      if (res.message.includes('Connessione internet assente')) {
-        onSaveGeminiKey(trimmed);
-      }
-    }
-    setKeyStatus({ ok: res.ok, text: res.message });
   };
 
   return (
@@ -216,34 +168,17 @@ export function SettingsSheet({
               ))}
             </div>
 
-            <button
-              id="toggle-low-fodmap-settings"
-              type="button"
-              onClick={() =>
-                onUpdateProfile({ lowFodmapMode: !profile.lowFodmapMode })
-              }
-              className="w-full flex items-center justify-between gap-3 rounded-2xl bg-card border border-line p-3 text-left"
-            >
+            <div className="flex items-start gap-2.5 rounded-2xl bg-card border border-line p-3">
+              <Leaf className="h-4 w-4 text-sage shrink-0 mt-0.5" />
               <div>
                 <div className="text-sm font-semibold text-ink">
-                  Modalità Low-FODMAP
+                  Controllo FODMAP sempre attivo
                 </div>
                 <div className="text-xs text-muted">
                   6 sottogruppi, avviso stacking nei pasti e scanner etichette
                 </div>
               </div>
-              <div
-                className={`h-7 w-12 shrink-0 rounded-full p-1 transition-colors ${
-                  profile.lowFodmapMode ? 'bg-sage' : 'bg-line-strong'
-                }`}
-              >
-                <div
-                  className={`h-5 w-5 rounded-full bg-white shadow transition-transform ${
-                    profile.lowFodmapMode ? 'translate-x-5' : 'translate-x-0'
-                  }`}
-                />
-              </div>
-            </button>
+            </div>
           </section>
 
           {/* 3. PROFILO FISICO & PASSI NEL BUDGET */}
@@ -389,100 +324,63 @@ export function SettingsSheet({
             </button>
           </section>
 
-          {/* 4. ANALISI FOTO PIATTO (AI OPZIONALE - GEMINI BYOK) */}
-          <section
-            ref={aiSectionRef}
-            className="rounded-3xl bg-subtle/60 border border-line p-4 space-y-3"
-          >
+          {/* 4. ACCESSO PRIVATO (PIN) */}
+          <section className="rounded-3xl bg-subtle/60 border border-line p-4 space-y-3">
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Camera className="h-4 w-4 text-terracotta" />
-                <span className="text-xs font-semibold uppercase tracking-wider text-muted">
-                  Analisi Foto Piatto (AI Opzionale)
-                </span>
-              </div>
-              {geminiApiKey && (
-                <span className="rounded-full bg-sage-soft px-2 py-0.5 text-[10px] font-semibold text-sage">
-                  Attiva
-                </span>
-              )}
+              <span className="text-xs font-semibold uppercase tracking-wider text-muted">
+                Accesso privato
+              </span>
+              <span className="inline-flex items-center gap-1 rounded-full bg-sage-soft px-2 py-0.5 text-[10px] font-semibold text-sage">
+                <ShieldCheck className="h-3 w-3" />
+                Sbloccato
+              </span>
             </div>
-
             <p className="text-xs text-muted leading-relaxed">
-              1. Apri <strong>aistudio.google.com/apikey</strong> con il tuo
-              account Google.
-              <br />
-              2. Tocca <em>“Create API Key”</em> (piano gratuito, 0 €).
-              <br />
-              3. Incollala qui sotto: resta salvata esclusivamente nel tuo
-              browser e sblocca il tasto <strong>Foto piatto (AI)</strong>.
+              Kalo funziona solo sui telefoni sbloccati con il vostro PIN. Tutto
+              è incluso e gratuito, compresa la Foto piatto (AI).
             </p>
-
-            <div className="relative">
-              <KeyRound className="h-4 w-4 text-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                id="gemini-api-key-input"
-                type="password"
-                placeholder="AIzaSy..."
-                value={keyDraft}
-                onChange={(e) => setKeyDraft(e.target.value)}
-                className="w-full rounded-2xl bg-card border border-line pl-10 pr-3.5 py-2.5 text-ink focus:outline-none focus:border-terracotta"
-              />
-            </div>
-
-            <div className="flex gap-2">
-              <button
-                id="verify-gemini-key-btn"
-                type="button"
-                disabled={verifyingKey || !keyDraft.trim()}
-                onClick={() => void handleVerifyAndSaveKey()}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-2xl bg-terracotta disabled:opacity-45 text-white font-semibold py-2.5 px-3 text-xs"
-              >
-                {verifyingKey ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Check className="h-3.5 w-3.5" />
-                )}
-                <span>Verifica e salva chiave</span>
-              </button>
-
-              {(geminiApiKey || keyDraft) && (
+            {confirmLock ? (
+              <div className="grid grid-cols-2 gap-2">
                 <button
-                  id="remove-gemini-key-btn"
                   type="button"
-                  onClick={() => {
-                    onSaveGeminiKey('');
-                    setKeyDraft('');
-                    setKeyStatus({
-                      ok: true,
-                      text: 'Chiave rimossa dal browser.',
-                    });
-                  }}
-                  className="inline-flex items-center justify-center gap-1 rounded-2xl bg-card border border-line px-3 py-2.5 text-xs font-semibold text-rust"
+                  onClick={() => setConfirmLock(false)}
+                  className="rounded-2xl bg-card border border-line py-2.5 px-3 text-xs font-semibold text-ink"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  <span>Rimuovi</span>
+                  Annulla
                 </button>
-              )}
-            </div>
-
-            {keyStatus && (
-              <p
-                className={`text-xs font-medium rounded-2xl px-3 py-2 ${
-                  keyStatus.ok
-                    ? 'bg-sage-soft text-sage'
-                    : 'bg-rust-soft text-rust'
-                }`}
+                <button
+                  id="confirm-lock-device-btn"
+                  type="button"
+                  onClick={onLockDevice}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-2xl bg-rust text-white py-2.5 px-3 text-xs font-semibold"
+                >
+                  <Lock className="h-3.5 w-3.5" />
+                  <span>Sì, blocca</span>
+                </button>
+              </div>
+            ) : (
+              <button
+                id="lock-device-btn"
+                type="button"
+                onClick={() => setConfirmLock(true)}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-2xl bg-card border border-line py-2.5 px-3 text-xs font-semibold text-ink hover:bg-subtle"
               >
-                {keyStatus.text}
+                <Lock className="h-3.5 w-3.5 text-terracotta" />
+                <span>Blocca questo telefono (servirà di nuovo il PIN)</span>
+              </button>
+            )}
+            {confirmLock && (
+              <p className="text-[11px] text-muted">
+                I tuoi dati restano salvati: dopo aver reinserito il PIN ritrovi
+                tutto com’era.
               </p>
             )}
           </section>
 
-          {/* 5. BACKUP JSON & MODALITÀ DEMO */}
+          {/* 5. BACKUP JSON */}
           <section className="rounded-3xl bg-subtle/60 border border-line p-4 space-y-3">
             <div className="text-xs font-semibold uppercase tracking-wider text-muted">
-              Dati, Backup & Modalità Demo
+              Dati & Backup
             </div>
 
             <div className="grid grid-cols-2 gap-2">
@@ -519,37 +417,9 @@ export function SettingsSheet({
             </div>
 
             <p className="text-[11px] text-muted">
-              Per sicurezza, l’esportazione JSON non include mai la tua chiave
-              Gemini API personale.
+              Usa il backup per spostare i tuoi dati su un nuovo telefono. Il
+              file non contiene mai il codice di accesso del dispositivo.
             </p>
-
-            <button
-              id="toggle-demo-mode-btn"
-              type="button"
-              onClick={() => onToggleDemoMode(!demoActive)}
-              className="w-full flex items-center justify-between gap-3 rounded-2xl bg-card border border-line p-3 text-left"
-            >
-              <div>
-                <div className="text-sm font-semibold text-ink">
-                  Modalità Demo (30 giorni realistici)
-                </div>
-                <div className="text-xs text-muted">
-                  Isolata dai tuoi dati reali: disattivandola ritrovi tutto
-                  intatto
-                </div>
-              </div>
-              <div
-                className={`h-7 w-12 shrink-0 rounded-full p-1 transition-colors ${
-                  demoActive ? 'bg-amber' : 'bg-line-strong'
-                }`}
-              >
-                <div
-                  className={`h-5 w-5 rounded-full bg-white shadow transition-transform ${
-                    demoActive ? 'translate-x-5' : 'translate-x-0'
-                  }`}
-                />
-              </div>
-            </button>
           </section>
 
           {/* 6. DISCLAIMER TRASPARENTE */}

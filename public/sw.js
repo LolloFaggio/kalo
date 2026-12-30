@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kalo-pwa-v1';
+const CACHE_NAME = 'kalo-pwa-v2';
 const PRECACHE_URLS = ['./', './index.html', './manifest.webmanifest', './icon.svg', './icon-192.png', './apple-touch-icon.png'];
 
 self.addEventListener('install', (event) => {

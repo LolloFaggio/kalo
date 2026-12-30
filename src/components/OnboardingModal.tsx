@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Leaf, Sparkles } from 'lucide-react';
+import { Check, Leaf } from 'lucide-react';
 import type {
   ActivityLevel,
   BiologicalSex,
@@ -20,11 +20,9 @@ import { formatItalianInt } from '../lib/dateUtils';
 export function OnboardingModal({
   initialProfile,
   onComplete,
-  onStartDemo,
 }: {
   initialProfile: UserProfile;
   onComplete: (profile: UserProfile) => void;
-  onStartDemo: () => void;
 }) {
   const [sex, setSex] = useState<BiologicalSex>(initialProfile.sex);
   const [age, setAge] = useState(String(initialProfile.age));
@@ -32,9 +30,6 @@ export function OnboardingModal({
   const [heightCm, setHeightCm] = useState(String(initialProfile.heightCm));
   const [dietPreference, setDietPreference] = useState<DietPreference>(
     initialProfile.dietPreference
-  );
-  const [lowFodmapMode, setLowFodmapMode] = useState(
-    initialProfile.lowFodmapMode
   );
   const [activityLevel, setActivityLevel] = useState<ActivityLevel>(
     initialProfile.activityLevel
@@ -59,7 +54,7 @@ export function OnboardingModal({
     ),
     heightCm: Math.min(225, Math.max(130, Math.round(Number(heightCm) || 167))),
     dietPreference,
-    lowFodmapMode,
+    lowFodmapMode: true,
     activityLevel,
     goalPreset,
     customBudgetKcal: Math.min(
@@ -222,32 +217,14 @@ export function OnboardingModal({
               ))}
             </div>
 
-            <button
-              type="button"
-              onClick={() => setLowFodmapMode((v) => !v)}
-              className="w-full flex items-center justify-between gap-3 rounded-2xl bg-subtle/80 border border-line p-3 text-left"
-            >
-              <div>
-                <div className="text-sm font-semibold text-ink">
-                  Modalità Low-FODMAP
-                </div>
-                <div className="text-xs text-muted mt-0.5">
-                  Traccia i 6 sottogruppi, avvisa sull’accumulo (stacking) e
-                  analizza le etichette.
-                </div>
-              </div>
-              <div
-                className={`h-7 w-12 shrink-0 rounded-full p-1 transition-colors ${
-                  lowFodmapMode ? 'bg-sage' : 'bg-line-strong'
-                }`}
-              >
-                <div
-                  className={`h-5 w-5 rounded-full bg-white shadow transition-transform ${
-                    lowFodmapMode ? 'translate-x-5' : 'translate-x-0'
-                  }`}
-                />
-              </div>
-            </button>
+            <div className="flex items-start gap-2.5 rounded-2xl bg-sage-soft/70 border border-sage/25 p-3">
+              <Leaf className="h-4 w-4 text-sage shrink-0 mt-0.5" />
+              <p className="text-xs text-ink leading-relaxed">
+                <strong>Controllo FODMAP sempre attivo:</strong> traccia i 6
+                sottogruppi, avvisa sull’accumulo (stacking) e analizza le
+                etichette.
+              </p>
+            </div>
           </section>
 
           {/* Obiettivo calorico e ritmo */}
@@ -375,15 +352,6 @@ export function OnboardingModal({
               <span>Inizia il tuo equilibrio</span>
             </button>
 
-            <button
-              id="onboard-demo-btn"
-              type="button"
-              onClick={onStartDemo}
-              className="w-full flex items-center justify-center gap-1.5 rounded-2xl bg-subtle hover:bg-subtle-hover text-muted text-xs font-semibold py-2.5 px-3 transition-colors"
-            >
-              <Sparkles className="h-3.5 w-3.5 text-amber" />
-              <span>Oppure esplora subito con 30 giorni di Demo</span>
-            </button>
           </section>
         </div>
       </div>

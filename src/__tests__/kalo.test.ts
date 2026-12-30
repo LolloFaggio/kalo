@@ -27,15 +27,20 @@ import { SPINTA_MESSAGES_POOL } from '../data/dailySpinte';
 import {
   createDefaultStoreData,
   exportBackupJson,
-  loadActiveStore,
+  LEGACY_STORAGE_KEYS,
   loadRealStoreData,
   parseImportedBackupJson,
-   sanitizeStoreData,
-  saveGeminiApiKey,
+  purgeLegacyStorage,
+  sanitizeStoreData,
   saveRealStoreData,
-  setDemoMode,
   STORAGE_KEY,
 } from '../lib/storage';
+import {
+  ACCESS_STORAGE_KEY,
+  loadAccessToken,
+  mapAiItems,
+  saveAccessToken,
+} from '../lib/kaloCloud';
 import type { LoggedFoodEntry, UserProfile } from '../types/kalo';
 
 describe('1. parseHealthNumber & URL Health Sync Parser', () => {
@@ -417,12 +422,12 @@ describe('4. Offline Fresh Food DB (900+) & Vegetarian Recipes (30+ / 20+ Low-FO
   });
 });
 
-describe('5. Safe Storage, Corrupt Data Recovery & Strict Demo Mode Isolation', () => {
+describe('5. Safe Storage, Corrupt Data Recovery, No Demo & Private Access', () => {
   beforeEach(() => {
     window.localStorage.clear();
   });
 
-  it('isolates Demo Mode completely from real user data and restores real data untouched', () => {
+  it('purges legacy demo data and old Gemini keys without touching real user data', () => {
     const realStore = createDefaultStoreData();
     realStore.profile.onboarded = true;
     realStore.profile.weightKg = 68.5;
@@ -444,29 +449,72 @@ describe('5. Safe Storage, Corrupt Data Recovery & Strict Demo Mode Isolation', 
       ],
     };
     saveRealStoreData(realStore);
+    window.localStorage.setItem('kalo_demo_active_v1', 'true');
+    window.localStorage.setItem('kalo_demo_data_v1', '{"days":{}}');
+    window.localStorage.setItem('kalo_gemini_api_key_v1', 'AIzaSyOldKey');
 
-    // Enable Demo Mode
-    const demoData = setDemoMode(true, '2026-12-30');
-    expect(Object.keys(demoData.days).length).toBe(30);
-    expect(loadActiveStore('2026-12-30').demoActive).toBe(true);
+    purgeLegacyStorage();
 
-    // Real data in kalo_data_v1 must remain untouched while Demo Mode is active
-    const underlyingReal = loadRealStoreData();
-    expect(underlyingReal.profile.weightKg).toBe(68.5);
-    expect(Object.keys(underlyingReal.days)).toEqual(['2026-12-30']);
-    expect(underlyingReal.days['2026-12-30'].entries[0].name).toBe(
-      'La mia colazione vera'
-    );
-
-    // Disable Demo Mode -> real data returns intact
-    const restored = setDemoMode(false, '2026-12-30');
-    expect(loadActiveStore('2026-12-30').demoActive).toBe(false);
-    expect(restored.profile.weightKg).toBe(68.5);
-    expect(restored.days['2026-12-30'].waterGlasses).toBe(7);
-    expect(restored.days['2026-12-30'].entries[0].kcal).toBe(380);
+    for (const key of LEGACY_STORAGE_KEYS) {
+      expect(window.localStorage.getItem(key)).toBeNull();
+    }
+    const real = loadRealStoreData();
+    expect(real.profile.weightKg).toBe(68.5);
+    expect(real.days['2026-12-30'].waterGlasses).toBe(7);
+    expect(real.days['2026-12-30'].entries[0].name).toBe('La mia colazione vera');
   });
 
-  it('recovers gracefully from corrupted localStorage and excludes Gemini API key from JSON exports', () => {
+  it('keeps FODMAP tracking always on, even for old data that had it disabled', () => {
+    const sanitized = sanitizeStoreData({ profile: { lowFodmapMode: false } });
+    expect(sanitized.profile.lowFodmapMode).toBe(true);
+    expect(createDefaultStoreData().profile.lowFodmapMode).toBe(true);
+  });
+
+  it('stores the device access token safely and never exports it in backups', () => {
+    expect(loadAccessToken()).toBe('');
+    window.localStorage.setItem(ACCESS_STORAGE_KEY, '{broken');
+    expect(loadAccessToken()).toBe('');
+    window.localStorage.setItem(ACCESS_STORAGE_KEY, JSON.stringify({ token: 'not-a-token' }));
+    expect(loadAccessToken()).toBe('');
+
+    const token = '3f2b8c1e-aaaa-bbbb-cccc-1234567890ab.1798623000000.SIGNATURE_abc';
+    saveAccessToken(token);
+    expect(loadAccessToken()).toBe(token);
+
+    const backupText = exportBackupJson(loadRealStoreData());
+    expect(backupText).not.toContain('SIGNATURE_abc');
+    expect(backupText).not.toContain(ACCESS_STORAGE_KEY);
+
+    saveAccessToken('');
+    expect(loadAccessToken()).toBe('');
+  });
+
+  it('maps AI dish items into safe entries with valid FODMAP subgroups only', () => {
+    const items = mapAiItems([
+      {
+        name: 'Pasta con ceci',
+        grams: 9999,
+        kcal: -5,
+        protein: 12.34,
+        carbs: 60,
+        fat: 'x',
+        fodmapLevel: 'high',
+        fodmapSubgroups: ['gos', 'fructans', 'bogus'],
+      },
+      { name: '', fodmapLevel: 'weird' },
+    ]);
+    expect(items).toHaveLength(2);
+    expect(items[0].grams).toBe(1500);
+    expect(items[0].kcal).toBe(0);
+    expect(items[0].protein).toBe(12.3);
+    expect(items[0].fat).toBe(0);
+    expect(items[0].fodmapSubgroups).toEqual(['gos', 'fructans']);
+    expect(items[0].fodmap.gos).toBeGreaterThan(1);
+    expect(items[1].name).toBe('Pietanza 2');
+    expect(items[1].fodmapLevel).toBe('low');
+  });
+
+  it('recovers gracefully from corrupted localStorage and round-trips JSON backups', () => {
     window.localStorage.setItem(STORAGE_KEY, '{corrupted_json!!!');
     const recovered = loadRealStoreData();
     expect(recovered.version).toBe(1);
@@ -480,11 +528,7 @@ describe('5. Safe Storage, Corrupt Data Recovery & Strict Demo Mode Isolation', 
     expect(dirtySanitized.days['bad-date']).toBeUndefined();
     expect(dirtySanitized.days['2026-12-30'].waterGlasses).toBe(30);
 
-    // Verify API key is never included in exported backup JSON
-    saveGeminiApiKey('AIzaSySuperSecretPersonalKey123');
     const backupText = exportBackupJson(recovered);
-    expect(backupText).not.toContain('AIzaSySuperSecretPersonalKey123');
-
     const reimported = parseImportedBackupJson(backupText);
     expect(reimported.version).toBe(1);
     expect(reimported.profile.onboarded).toBe(true);

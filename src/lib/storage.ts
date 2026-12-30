@@ -1,7 +1,5 @@
 import type {
   DayLog,
-  DigestiveLevel,
-  EnergyLevel,
   HomeWidgetId,
   KaloStoreData,
   LoggedFoodEntry,
@@ -9,14 +7,15 @@ import type {
   UIConfig,
   UserProfile,
 } from '../types/kalo';
-import { ITALIAN_FOODS } from '../data/italianFoods';
-import { scaleFodmapProfile, ZERO_FODMAP } from './fodmapEngine';
-import { isValidDateKey, parseDateKey, shiftDateKey, toDateKey } from './dateUtils';
+import { ZERO_FODMAP } from './fodmapEngine';
+import { isValidDateKey } from './dateUtils';
 
 export const STORAGE_KEY = 'kalo_data_v1';
-export const DEMO_ACTIVE_KEY = 'kalo_demo_active_v1';
-export const DEMO_DATA_KEY = 'kalo_demo_data_v1';
-export const GEMINI_KEY_STORAGE = 'kalo_gemini_api_key_v1';
+export const LEGACY_STORAGE_KEYS = [
+  'kalo_demo_active_v1',
+  'kalo_demo_data_v1',
+  'kalo_gemini_api_key_v1',
+] as const;
 
 export const DEFAULT_PROFILE: UserProfile = {
   sex: 'female',
@@ -152,10 +151,8 @@ export function sanitizeStoreData(raw: unknown): KaloStoreData {
     weightKg: Math.round(clampNum(rawProfile.weightKg, 35, 250, fallback.profile.weightKg) * 10) / 10,
     heightCm: Math.round(clampNum(rawProfile.heightCm, 120, 230, fallback.profile.heightCm)),
     dietPreference,
-    lowFodmapMode:
-      typeof rawProfile.lowFodmapMode === 'boolean'
-        ? rawProfile.lowFodmapMode
-        : fallback.profile.lowFodmapMode,
+    // FODMAP tracking is always on in Kalo (no toggle).
+    lowFodmapMode: true,
     activityLevel,
     goalPreset,
     customBudgetKcal: Math.round(
@@ -354,300 +351,22 @@ export function saveRealStoreData(data: KaloStoreData): void {
   }
 }
 
-export function isDemoModeActive(): boolean {
-  try {
-    return window.localStorage.getItem(DEMO_ACTIVE_KEY) === 'true';
-  } catch {
-    return false;
-  }
-}
-
-const FOOD_BY_ID = new Map(ITALIAN_FOODS.map((f) => [f.id, f]));
-
-function buildDemoEntry(
-  foodId: string,
-  grams: number,
-  meal: LoggedFoodEntry['meal'],
-  dateKey: string,
-  idx: number
-): LoggedFoodEntry {
-  const food = FOOD_BY_ID.get(foodId) ?? ITALIAN_FOODS[0];
-  const factor = grams / 100;
-  return {
-    id: `demo-${dateKey}-${meal}-${idx}`,
-    meal,
-    name: food.name,
-    grams,
-    portionLabel: `${grams}g`,
-    kcal: Math.round(food.kcalPer100g * factor),
-    protein: Math.round(food.proteinPer100g * factor * 10) / 10,
-    carbs: Math.round(food.carbsPer100g * factor * 10) / 10,
-    fat: Math.round(food.fatPer100g * factor * 10) / 10,
-    foodId: food.id,
-    fodmap: scaleFodmapProfile(food.fodmapPer100g, grams),
-    fodmapPer100g: food.fodmapPer100g,
-    createdAt: `${dateKey}T12:00:00.000Z`,
-  };
-}
-
 /**
- * Generates an isolated, realistic 30-day vegetarian & Low-FODMAP Italian dataset.
- * Never touches `kalo_data_v1`.
+ * Removes leftovers from older Kalo builds (demo dataset, personal Gemini key).
+ * Kalo now has no demo mode and needs no personal API key.
  */
-export function generateDemoStoreData(todayKey = toDateKey()): KaloStoreData {
-  const profile: UserProfile = {
-    sex: 'female',
-    age: 32,
-    weightKg: 63,
-    heightCm: 168,
-    dietPreference: 'vegetarian',
-    lowFodmapMode: true,
-    activityLevel: 'light',
-    goalPreset: 'mild_deficit',
-    customBudgetKcal: 1750,
-    stepsGoal: 8500,
-    weeklyFreeDays: 1,
-    includeStepCaloriesInBudget: true,
-    onboarded: true,
-  };
-
-  const days: Record<string, DayLog> = {};
-
-  const breakfasts: Array<Array<[string, number]>> = [
-    [['fiocchi-avena', 45], ['bevanda-mandorla-senza-zuccheri', 180], ['mirtilli', 80], ['semi-chia', 12], ['sciroppo-acero', 12]],
-    [['yogurt-greco-0-senza-lattosio', 170], ['fragole', 95], ['noci-sgusciate', 22], ['fette-biscottate-senza-glutine', 27]],
-    [['pane-tostato-lievito-madre-farro', 50], ['uovo-intero', 120], ['cappuccino-senza-lattosio', 150]],
-    [['ricotta-senza-lattosio', 100], ['gallette-mais', 28], ['marmellata-fragole', 20], ['kiwi-verde-gold', 130]],
-  ];
-
-  const lunches: Array<Array<[string, number]>> = [
-    [['pasta-senza-glutine-mais-riso', 85], ['pesto-senza-aglio', 32], ['pomodorini-ciliegino', 55], ['parmigiano-reggiano', 15]],
-    [['quinoa-secca', 75], ['tofu-naturale-sodo', 140], ['carote', 120], ['zucchine', 60], ['olio-evo', 12]],
-    [['riso-carnaroli', 85], ['porro-parte-verde', 35], ['parmigiano-reggiano', 25], ['burro-classico', 10], ['lattuga-insalata-verde', 80]],
-    [['riso-venere', 80], ['feta-greca', 65], ['cetrioli', 110], ['olive-verdi-nere', 35], ['olio-evo', 10]],
-  ];
-
-  const dinners: Array<Array<[string, number]>> = [
-    [['uovo-intero', 120], ['spinaci-baby', 110], ['feta-greca', 50], ['pane-senza-glutine', 50], ['olio-evo', 10]],
-    [['tempeh-naturale', 110], ['riso-basmati', 65], ['broccoli-cimette', 70], ['olio-infuso-aglio', 10]],
-    [['melanzane', 80], ['passata-pomodoro-semplice', 95], ['mozzarella-senza-lattosio', 105], ['parmigiano-reggiano', 20], ['olio-evo', 10]],
-    [['tofu-affumicato', 130], ['patate-gialle', 200], ['rucola', 60], ['olio-evo', 12]],
-  ];
-
-  const snacks: Array<Array<[string, number]>> = [
-    [['gallette-riso', 24], ['burro-arachidi-100', 18], ['banana-poco-matura', 75]],
-    [['parmigiano-reggiano', 30], ['noci-sgusciate', 15], ['mandarini-clementine', 125]],
-    [['cioccolato-fondente-75', 22], ['kiwi-verde-gold', 140], ['mandorle', 10]],
-  ];
-
-  for (let offset = 29; offset >= 0; offset -= 1) {
-    const dateKey = shiftDateKey(todayKey, -offset);
-    const dt = parseDateKey(dateKey);
-    const weekday = dt.getDay(); // 0 Sun, 6 Sat
-    const isSunday = weekday === 0;
-    const isStackingSampleDay = offset === 3 || offset === 11 || offset === 21;
-
-    const bPlan = breakfasts[offset % breakfasts.length];
-    const lPlan = lunches[(offset + 1) % lunches.length];
-    const dPlan = dinners[(offset + 2) % dinners.length];
-    const sPlan = snacks[offset % snacks.length];
-
-    const entries: LoggedFoodEntry[] = [];
-    let idx = 0;
-
-    for (const [fid, g] of bPlan) {
-      entries.push(buildDemoEntry(fid, g, 'colazione', dateKey, idx++));
-    }
-    for (const [fid, g] of lPlan) {
-      entries.push(buildDemoEntry(fid, g, 'pranzo', dateKey, idx++));
-    }
-
-    if (isSunday) {
-      // Relaxed Sunday vegetarian free day
-      entries.push(buildDemoEntry('pizza-senza-glutine-senza-lattosio', 300, 'cena', dateKey, idx++));
-      entries.push(buildDemoEntry('sorbetto-limone-fragola', 110, 'cena', dateKey, idx++));
-    } else if (isStackingSampleDay) {
-      // Illustrative FODMAP stacking dinner (e.g. chickpeas + almonds -> GOS stacking)
-      entries.push(buildDemoEntry('ceci-scatola-sciacquati', 50, 'cena', dateKey, idx++));
-      entries.push(buildDemoEntry('mandorle', 16, 'cena', dateKey, idx++));
-      entries.push(buildDemoEntry('riso-basmati', 75, 'cena', dateKey, idx++));
-      entries.push(buildDemoEntry('olio-evo', 10, 'cena', dateKey, idx++));
-    } else {
-      for (const [fid, g] of dPlan) {
-        entries.push(buildDemoEntry(fid, g, 'cena', dateKey, idx++));
-      }
-    }
-
-    for (const [fid, g] of sPlan) {
-      entries.push(buildDemoEntry(fid, g, 'spuntini', dateKey, idx++));
-    }
-
-    const baseSteps = isSunday
-      ? 10400 + (offset % 4) * 450
-      : weekday === 6
-        ? 9600 + (offset % 3) * 520
-        : 6800 + ((offset * 670) % 3600);
-    const km = Math.round(((168 * 0.414) / 100000) * baseSteps * 100) / 100;
-    const activeKcal = Math.round(0.57 * 63 * km);
-
-    let energy: EnergyLevel = 'sereno';
-    let digestive: DigestiveLevel = 'leggero';
-
-    if (isStackingSampleDay) {
-      energy = 'scarico';
-      digestive = 'gonfio';
-    } else if (baseSteps >= 9200) {
-      energy = 'al_top';
-      digestive = 'leggero';
-    } else if (baseSteps >= 7800) {
-      energy = 'attivo';
-      digestive = 'leggero';
-    } else if (offset % 7 === 4) {
-      energy = 'sereno';
-      digestive = 'cosi_cosi';
-    }
-
-    days[dateKey] = {
-      date: dateKey,
-      entries,
-      stepRecord: {
-        steps: baseSteps,
-        km,
-        activeKcal,
-        source: 'health',
-        syncedAt: `${dateKey}T19:45:00.000Z`,
-      },
-      waterGlasses: 6 + (offset % 4),
-      energy,
-      digestive,
-      isFreeDay: isSunday,
-    };
-  }
-
-  return {
-    version: 1,
-    profile,
-    days,
-    favoriteFoods: [
-      {
-        id: 'fav-demo-1',
-        name: 'Yogurt greco 0% senza lattosio',
-        foodId: 'yogurt-greco-0-senza-lattosio',
-        grams: 170,
-        portionLabel: '1 vasetto (170g)',
-        kcal: 97,
-        protein: 17.5,
-        carbs: 6.5,
-        fat: 0.2,
-        fodmap: scaleFodmapProfile(
-          FOOD_BY_ID.get('yogurt-greco-0-senza-lattosio')?.fodmapPer100g,
-          170
-        ),
-      },
-      {
-        id: 'fav-demo-2',
-        name: 'Parmigiano Reggiano DOP (30+ mesi)',
-        foodId: 'parmigiano-reggiano',
-        grams: 30,
-        portionLabel: '1 porzione (30g)',
-        kcal: 121,
-        protein: 9.7,
-        carbs: 0,
-        fat: 8.9,
-        fodmap: { ...ZERO_FODMAP },
-      },
-    ],
-    savedMeals: [
-      {
-        id: 'saved-colazione-demo',
-        name: 'La mia colazione Low-FODMAP',
-        defaultMeal: 'colazione',
-        items: [
-          {
-            name: 'Fiocchi d’avena integrali',
-            foodId: 'fiocchi-avena',
-            grams: 45,
-            portionLabel: '45g',
-            kcal: 167,
-            protein: 5.9,
-            carbs: 26.8,
-            fat: 3.2,
-            fodmap: scaleFodmapProfile(FOOD_BY_ID.get('fiocchi-avena')?.fodmapPer100g, 45),
-          },
-          {
-            name: 'Mirtilli freschi',
-            foodId: 'mirtilli',
-            grams: 80,
-            portionLabel: '80g',
-            kcal: 46,
-            protein: 0.6,
-            carbs: 11.6,
-            fat: 0.2,
-            fodmap: scaleFodmapProfile(FOOD_BY_ID.get('mirtilli')?.fodmapPer100g, 80),
-          },
-        ],
-      },
-    ],
-    cachedProducts: [],
-    ui: {
-      theme: 'light',
-      homeWidgets: DEFAULT_HOME_WIDGETS.map((w) => ({ ...w })),
-      statsCharts: DEFAULT_STATS_CHARTS.map((c) => ({ ...c })),
-    },
-  };
-}
-
-export function loadActiveStore(todayKey = toDateKey()): {
-  demoActive: boolean;
-  data: KaloStoreData;
-} {
-  const demoActive = isDemoModeActive();
-  if (demoActive) {
-    try {
-      const cachedDemo = window.localStorage.getItem(DEMO_DATA_KEY);
-      if (cachedDemo) {
-        return { demoActive: true, data: sanitizeStoreData(JSON.parse(cachedDemo)) };
-      }
-    } catch {
-      // regenerate clean demo
-    }
-    const freshDemo = generateDemoStoreData(todayKey);
-    saveDemoStoreData(freshDemo);
-    return { demoActive: true, data: freshDemo };
-  }
-  return { demoActive: false, data: loadRealStoreData() };
-}
-
-export function saveDemoStoreData(data: KaloStoreData): void {
+export function purgeLegacyStorage(): void {
   try {
-    window.localStorage.setItem(DEMO_DATA_KEY, JSON.stringify(data));
-  } catch {
-    // ignore quota errors
-  }
-}
-
-export function setDemoMode(
-  enabled: boolean,
-  todayKey = toDateKey()
-): KaloStoreData {
-  try {
-    if (enabled) {
-      window.localStorage.setItem(DEMO_ACTIVE_KEY, 'true');
-      const demo = generateDemoStoreData(todayKey);
-      saveDemoStoreData(demo);
-      return demo;
-    } else {
-      window.localStorage.removeItem(DEMO_ACTIVE_KEY);
-      window.localStorage.removeItem(DEMO_DATA_KEY);
-      return loadRealStoreData();
+    for (const key of LEGACY_STORAGE_KEYS) {
+      window.localStorage.removeItem(key);
     }
   } catch {
-    return enabled ? generateDemoStoreData(todayKey) : loadRealStoreData();
+    // ignore storage errors
   }
 }
 
 export function exportBackupJson(data: KaloStoreData): string {
-  // Explicitly serialize only KaloStoreData (never includes kalo_gemini_api_key_v1)
+  // Explicitly serialize only KaloStoreData (never includes the device access token)
   const clean = sanitizeStoreData(data);
   return JSON.stringify(
     {
@@ -677,25 +396,4 @@ export function parseImportedBackupJson(rawText: string): KaloStoreData {
   const sanitized = sanitizeStoreData(payload);
   sanitized.profile.onboarded = true;
   return sanitized;
-}
-
-export function loadGeminiApiKey(): string {
-  try {
-    return (window.localStorage.getItem(GEMINI_KEY_STORAGE) ?? '').trim();
-  } catch {
-    return '';
-  }
-}
-
-export function saveGeminiApiKey(key: string): void {
-  try {
-    const trimmed = key.trim();
-    if (!trimmed) {
-      window.localStorage.removeItem(GEMINI_KEY_STORAGE);
-    } else {
-      window.localStorage.setItem(GEMINI_KEY_STORAGE, trimmed);
-    }
-  } catch {
-    // ignore
-  }
 }

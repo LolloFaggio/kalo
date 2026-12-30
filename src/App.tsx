@@ -4,7 +4,6 @@ import {
   BookOpen,
   Compass,
   Settings,
-  Sparkles,
   Sun,
 } from 'lucide-react';
 import type {
@@ -34,15 +33,13 @@ import {
 import { parseHealthSyncParams } from './lib/healthParser';
 import {
   exportBackupJson,
-  loadActiveStore,
-  loadGeminiApiKey,
   loadRealStoreData,
   parseImportedBackupJson,
-  saveDemoStoreData,
-  saveGeminiApiKey,
+  purgeLegacyStorage,
   saveRealStoreData,
-  setDemoMode,
 } from './lib/storage';
+import { loadAccessToken, saveAccessToken } from './lib/kaloCloud';
+import { LockScreen } from './components/LockScreen';
 import { OnboardingModal } from './components/OnboardingModal';
 import { AddFoodSheet, MEAL_LABELS } from './components/AddFoodSheet';
 import {
@@ -58,12 +55,12 @@ import { SettingsSheet } from './components/SettingsSheet';
 export function App() {
   const todayKey = useMemo(() => toDateKey(), []);
 
-  const [storeState, setStoreState] = useState<{
-    demoActive: boolean;
-    data: KaloStoreData;
-  }>(() => loadActiveStore(todayKey));
+  const [store, setStore] = useState<KaloStoreData>(() => {
+    purgeLegacyStorage();
+    return loadRealStoreData();
+  });
 
-  const [geminiKey, setGeminiKey] = useState<string>(() => loadGeminiApiKey());
+  const [accessToken, setAccessToken] = useState<string>(() => loadAccessToken());
   const [selectedDate, setSelectedDate] = useState<string>(todayKey);
   const [activeTab, setActiveTab] = useState<ActiveTab>('oggi');
 
@@ -72,10 +69,7 @@ export function App() {
   const [stepsSheetOpen, setStepsSheetOpen] = useState(false);
   const [healthGuideOpen, setHealthGuideOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [focusAiInSettings, setFocusAiInSettings] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
-
-  const { demoActive, data: store } = storeState;
 
   const showToast = useCallback(
     (
@@ -108,14 +102,10 @@ export function App() {
 
   const updateStore = useCallback(
     (updater: (prev: KaloStoreData) => KaloStoreData) => {
-      setStoreState((prev) => {
-        const nextData = updater(prev.data);
-        if (prev.demoActive) {
-          saveDemoStoreData(nextData);
-        } else {
-          saveRealStoreData(nextData);
-        }
-        return { ...prev, data: nextData };
+      setStore((prev) => {
+        const nextData = updater(prev);
+        saveRealStoreData(nextData);
+        return nextData;
       });
     },
     []
@@ -160,21 +150,6 @@ export function App() {
       };
 
       const resolved = resolveStepMetrics(newRecord, store.profile);
-
-      // If real URL sync arrives while Demo Mode was active, save to real data unless it's an in-app test
-      if (!allowUndo && demoActive) {
-        const real = loadRealStoreData();
-        const existingDay = real.days[parsed.date] ?? {
-          date: parsed.date,
-          entries: [],
-          waterGlasses: 0,
-        };
-        real.days[parsed.date] = {
-          ...existingDay,
-          stepRecord: newRecord,
-        };
-        saveRealStoreData(real);
-      }
 
       updateStore((prev) => {
         const existingDay = prev.days[parsed.date] ?? {
@@ -227,7 +202,7 @@ export function App() {
 
       return true;
     },
-    [demoActive, showToast, store.days, store.profile, todayKey, updateStore]
+    [showToast, store.days, store.profile, todayKey, updateStore]
   );
 
   useEffect(() => {
@@ -526,21 +501,21 @@ export function App() {
     }));
   };
 
-  const handleToggleDemoMode = (enabled: boolean) => {
-    const nextData = setDemoMode(enabled, todayKey);
-    setStoreState({ demoActive: enabled, data: nextData });
-    setSelectedDate(todayKey);
-    showToast(
-      enabled
-        ? 'Modalità Demo attiva (30 giorni di esempio). I tuoi dati reali sono al sicuro.'
-        : 'Bentornato nei tuoi dati personali.',
-      { tone: enabled ? 'amber' : 'sage' }
-    );
+  const handleUnlocked = (token: string) => {
+    saveAccessToken(token);
+    setAccessToken(token);
+  };
+
+  const handleLockDevice = (message?: string) => {
+    saveAccessToken('');
+    setAccessToken('');
+    setSettingsOpen(false);
+    setAddFoodMeal(null);
+    if (message) showToast(message, { tone: 'amber' });
   };
 
   const handleExportBackup = () => {
-    const targetData = demoActive ? loadRealStoreData() : store;
-    const json = exportBackupJson(targetData);
+    const json = exportBackupJson(store);
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -558,11 +533,8 @@ export function App() {
     reader.onload = () => {
       try {
         const imported = parseImportedBackupJson(String(reader.result));
-        if (demoActive) {
-          setDemoMode(false, todayKey);
-        }
         saveRealStoreData(imported);
-        setStoreState({ demoActive: false, data: imported });
+        setStore(imported);
         showToast('Backup ripristinato correttamente!', { tone: 'sage' });
       } catch (err) {
         showToast(
@@ -576,8 +548,13 @@ export function App() {
     reader.readAsText(file);
   };
 
+  // Private access: only devices unlocked with the shared PIN can use Kalo
+  if (!accessToken) {
+    return <LockScreen onUnlocked={handleUnlocked} />;
+  }
+
   // First-launch Onboarding screen
-  if (!store.profile.onboarded && !demoActive) {
+  if (!store.profile.onboarded) {
     return (
       <OnboardingModal
         initialProfile={store.profile}
@@ -588,7 +565,6 @@ export function App() {
           }));
           showToast('Benvenuto su Kalo! Buon equilibrio.', { tone: 'sage' });
         }}
-        onStartDemo={() => handleToggleDemoMode(true)}
       />
     );
   }
@@ -596,7 +572,7 @@ export function App() {
   return (
     <div className="min-h-dvh w-full flex justify-center">
       <div className="w-full max-w-md min-h-dvh bg-base text-ink flex flex-col relative shadow-sm">
-        {/* TOP BAR (Wordmark + Demo pill if active + single clean Settings icon) */}
+        {/* TOP BAR (Wordmark + single clean Settings icon) */}
         <header className="sticky top-0 z-30 bg-base/90 backdrop-blur-md border-b border-line/60 px-4 safe-top pb-2.5 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <svg
@@ -622,32 +598,13 @@ export function App() {
             <span className="font-editorial text-xl font-semibold tracking-tight text-ink">
               Kalo
             </span>
-            {store.profile.lowFodmapMode && (
-              <span className="rounded-full bg-sage-soft px-2 py-0.5 text-[10px] font-semibold text-sage">
-                Low-FODMAP
-              </span>
-            )}
           </div>
 
           <div className="flex items-center gap-2">
-            {demoActive && (
-              <button
-                type="button"
-                onClick={() => handleToggleDemoMode(false)}
-                className="inline-flex items-center gap-1 rounded-full bg-amber-soft border border-amber/35 px-2.5 py-1 text-[11px] font-semibold text-amber"
-              >
-                <Sparkles className="h-3 w-3" />
-                <span>Demo · Esci</span>
-              </button>
-            )}
-
             <button
               id="open-settings-btn"
               type="button"
-              onClick={() => {
-                setFocusAiInSettings(false);
-                setSettingsOpen(true);
-              }}
+              onClick={() => setSettingsOpen(true)}
               aria-label="Impostazioni"
               className="h-9 w-9 rounded-full bg-card border border-line flex items-center justify-center text-ink hover:bg-subtle shadow-2xs transition-colors"
             >
@@ -786,7 +743,10 @@ export function App() {
           favoriteFoods={store.favoriteFoods}
           savedMeals={store.savedMeals}
           cachedProducts={store.cachedProducts}
-          geminiApiKey={geminiKey}
+          accessToken={accessToken}
+          onAccessRevoked={() =>
+            handleLockDevice('Il PIN è cambiato: inseriscilo di nuovo per continuare.')
+          }
           onClose={() => setAddFoodMeal(null)}
           onAddEntries={handleAddEntries}
           onToggleFavoriteFood={handleToggleFavoriteFood}
@@ -803,10 +763,6 @@ export function App() {
             }))
           }
           onCacheProduct={handleCacheProduct}
-          onOpenAiSettings={() => {
-            setFocusAiInSettings(true);
-            setSettingsOpen(true);
-          }}
         />
 
         <QuickStepsSheet
@@ -832,21 +788,14 @@ export function App() {
 
         <SettingsSheet
           isOpen={settingsOpen}
-          focusAiSection={focusAiInSettings}
           storeData={store}
-          demoActive={demoActive}
-          geminiApiKey={geminiKey}
           onClose={() => setSettingsOpen(false)}
           onUpdateProfile={handleUpdateProfile}
           onSetTheme={handleSetTheme}
-          onSaveGeminiKey={(key) => {
-            saveGeminiApiKey(key);
-            setGeminiKey(key);
-          }}
           onOpenHealthGuide={() => setHealthGuideOpen(true)}
           onExportBackup={handleExportBackup}
           onImportBackupFile={handleImportBackupFile}
-          onToggleDemoMode={handleToggleDemoMode}
+          onLockDevice={() => handleLockDevice()}
         />
       </div>
     </div>

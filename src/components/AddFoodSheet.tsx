@@ -11,7 +11,6 @@ import {
   Minus,
   Plus,
   Search,
-  Sparkles,
   Star,
   Trash2,
   WifiOff,
@@ -45,9 +44,10 @@ import {
 } from '../lib/fodmapEngine';
 import { searchOpenFoodFacts } from '../lib/openFoodFacts';
 import {
-  analyzeDishPhotoWithGemini,
+  AccessRevokedError,
+  analyzeDishPhoto,
   type AiEstimatedDishItem,
-} from '../lib/geminiVision';
+} from '../lib/kaloCloud';
 import { FodmapBadge, FodmapSixBars } from './FodmapBadge';
 import { BarcodeScannerView } from './BarcodeScannerView';
 
@@ -83,14 +83,14 @@ export function AddFoodSheet({
   favoriteFoods,
   savedMeals,
   cachedProducts,
-  geminiApiKey,
+  accessToken,
+  onAccessRevoked,
   onClose,
   onAddEntries,
   onToggleFavoriteFood,
   onDeleteFavoriteFood,
   onDeleteSavedMeal,
   onCacheProduct,
-  onOpenAiSettings,
 }: {
   isOpen: boolean;
   initialMeal: MealType;
@@ -98,14 +98,14 @@ export function AddFoodSheet({
   favoriteFoods: FavoriteFood[];
   savedMeals: SavedMeal[];
   cachedProducts: PackagedFoodProduct[];
-  geminiApiKey: string;
+  accessToken: string;
+  onAccessRevoked: () => void;
   onClose: () => void;
   onAddEntries: (entries: LoggedFoodEntry[], mealName: string) => void;
   onToggleFavoriteFood: (fav: Omit<FavoriteFood, 'id'>) => void;
   onDeleteFavoriteFood: (id: string) => void;
   onDeleteSavedMeal: (id: string) => void;
   onCacheProduct: (product: PackagedFoodProduct) => void;
-  onOpenAiSettings: () => void;
 }) {
   const [meal, setMeal] = useState<MealType>(initialMeal);
   const [mode, setMode] = useState<
@@ -466,10 +466,14 @@ export function AddFoodSheet({
     setAiItems([]);
 
     try {
-      const result = await analyzeDishPhotoWithGemini(file, geminiApiKey);
+      const result = await analyzeDishPhoto(file, accessToken);
       setAiPreviewUrl(result.previewDataUrl);
       setAiItems(result.items);
     } catch (err) {
+      if (err instanceof AccessRevokedError) {
+        onAccessRevoked();
+        return;
+      }
       setAiError(
         err instanceof Error
           ? err.message
@@ -638,21 +642,19 @@ export function AddFoodSheet({
             )}
         </div>
 
-        {/* Hidden file input for Gemini Dish Photo */}
-        {geminiApiKey && (
-          <input
-            ref={photoInputRef}
-            type="file"
-            accept="image/*"
-            capture="environment"
-            className="hidden"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              e.target.value = '';
-              void handlePhotoSelected(file);
-            }}
-          />
-        )}
+        {/* Hidden file input for AI Dish Photo (always available) */}
+        <input
+          ref={photoInputRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            void handlePhotoSelected(file);
+          }}
+        />
 
         {/* Scrollable Sheet Body */}
         <div className="flex-1 overflow-y-auto px-4 py-3.5 safe-bottom-sheet">
@@ -1045,7 +1047,7 @@ export function AddFoodSheet({
               </button>
             </div>
           ) : mode === 'ai_photo' ? (
-            /* 4. GEMINI AI DISH PHOTO REVIEW */
+            /* 4. AI DISH PHOTO REVIEW */
             <div className="space-y-4 animate-soft-in">
               <div className="flex items-center justify-between">
                 <button
@@ -1073,8 +1075,8 @@ export function AddFoodSheet({
                     Analisi del piatto in corso...
                   </p>
                   <p className="text-xs text-muted">
-                    Stimo ingredienti, grammi, calorie e possibili FODMAP con
-                    Gemini Vision.
+                    Stimo ingredienti, grammi, calorie e possibili FODMAP.
+                    Di solito bastano 10 secondi.
                   </p>
                 </div>
               )}
@@ -1227,18 +1229,16 @@ export function AddFoodSheet({
                   <span className="hidden min-[385px]:inline">Codice</span>
                 </button>
 
-                {geminiApiKey && (
-                  <button
-                    id="open-ai-photo-btn"
-                    type="button"
-                    onClick={() => photoInputRef.current?.click()}
-                    title="Foto piatto (AI)"
-                    className="shrink-0 inline-flex items-center gap-1.5 rounded-2xl bg-terracotta-soft border border-terracotta/30 px-3 py-2 text-xs font-semibold text-terracotta"
-                  >
-                    <Camera className="h-4 w-4" />
-                    <span className="hidden min-[395px]:inline">Foto AI</span>
-                  </button>
-                )}
+                <button
+                  id="open-ai-photo-btn"
+                  type="button"
+                  onClick={() => photoInputRef.current?.click()}
+                  title="Foto piatto (AI)"
+                  className="shrink-0 inline-flex items-center gap-1.5 rounded-2xl bg-terracotta-soft border border-terracotta/30 px-3 py-2 text-xs font-semibold text-terracotta"
+                >
+                  <Camera className="h-4 w-4" />
+                  <span className="hidden min-[395px]:inline">Foto AI</span>
+                </button>
               </div>
 
               {/* Filter Chips + Create Custom Food Chip */}
@@ -1284,29 +1284,6 @@ export function AddFoodSheet({
                   <span>Crea nuovo cibo</span>
                 </button>
               </div>
-
-              {/* Discreet 1-line link when AI key is not configured */}
-              {!geminiApiKey && !query && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    onOpenAiSettings();
-                  }}
-                  className="w-full flex items-center justify-between rounded-2xl bg-subtle/60 border border-line/70 px-3 py-2 text-left text-[11px] text-muted hover:text-ink"
-                >
-                  <span className="inline-flex items-center gap-1.5">
-                    <Sparkles className="h-3.5 w-3.5 text-amber shrink-0" />
-                    <span>
-                      Vuoi stimare un piatto con una foto? Attiva Gemini AI
-                      gratuito
-                    </span>
-                  </span>
-                  <span className="font-semibold text-terracotta ml-2">
-                    Attiva →
-                  </span>
-                </button>
-              )}
 
               {/* 5A. LIVE SUPERMARKET & BRANDED CATALOG (4,000,000+ PRODUCTS) - SHOWN PROMINENTLY WHEN TYPING */}
               {query.trim().length >= 2 && (
