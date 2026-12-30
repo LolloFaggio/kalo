@@ -5,7 +5,7 @@ export const PROTEINE_LATTICINI_FOODS: CompactFoodRow[] = [
   // Tofu, Tempeh, Seitan & Alternative Vegetali/Vegane
   ['tofu-naturale-sodo', 'Tofu al naturale (panetto sodo)', 'proteine_veg', 124, 13.8, 1.2, 7.0, '1 porzione (150g)', 150, 'vegan', f({ gos: 0.18, fructans: 0.1 }), ['soia', 'valsoia', 'low fodmap'], 'Il tofu sodo pressato è Low-FODMAP fino a 170g'],
   ['tofu-affumicato', 'Tofu affumicato sodo', 'proteine_veg', 142, 15.6, 1.6, 8.1, '1 porzione (125g)', 125, 'vegan', f({ gos: 0.2, fructans: 0.14 }), ['soia', 'low fodmap']],
-  ['tofu-alle-erbe-basilico', 'Tofu sodo al basilico o erbe mediterranee', 'proteali' as never, 138, 14.8, 1.8, 7.8, '1 porzione (125g)', 125, 'vegan', f({ gos: 0.2, fructans: 0.15 })].map((v, i) => (i === 2 ? 'proteine_veg' : v)) as CompactFoodRow,
+  ['tofu-alle-erbe-basilico', 'Tofu sodo al basilico o erbe mediterranee', 'proteine_veg', 138, 14.8, 1.8, 7.8, '1 porzione (125g)', 125, 'vegan', f({ gos: 0.2, fructans: 0.15 }), ['low fodmap']],
   ['tofu-alla-piastra', 'Tofu dorato alla piastra con filo d’olio', 'proteine_veg', 158, 14.2, 1.4, 10.5, '1 porzione (140g)', 140, 'vegan', f({ gos: 0.18, fructans: 0.1 }), ['low fodmap']],
   ['tofu-strapazzato-curcuma', 'Tofu strapazzato (Scramble) alla curcuma', 'proteine_veg', 146, 13.5, 2.0, 9.4, '1 porzione (150g)', 150, 'vegan', f({ gos: 0.2, fructans: 0.12 }), ['colazione salata', 'low fodmap']],
   ['tofu-vellutato-silken', 'Tofu vellutato (Silken tofu)', 'proteine_veg', 62, 5.3, 2.2, 3.4, '1 porzione (150g)', 150, 'vegan', f({ gos: 0.88, fructans: 0.35 }), ['soia'], 'Trattiene il siero di soia: ricco di GOS oltre 40g'],
