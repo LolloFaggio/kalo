@@ -122,15 +122,20 @@ async function issueToken(env, deviceId) {
   return `${payload}.${await sign(env, payload)}`;
 }
 
-async function verifyToken(env, request) {
-  const auth = request.headers.get('Authorization') || '';
-  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+async function verifyRawToken(env, rawToken) {
+  const token = typeof rawToken === 'string' ? rawToken.trim() : '';
   const parts = token.split('.');
   if (parts.length !== 3) return null;
   const [deviceId, iat, sig] = parts;
   if (!/^[a-zA-Z0-9-]{8,64}$/.test(deviceId) || !/^\d{10,16}$/.test(iat)) return null;
   const expected = await sign(env, `${deviceId}.${iat}`);
   return timingSafeEqual(sig, expected) ? deviceId : null;
+}
+
+async function verifyToken(env, request) {
+  const auth = request.headers.get('Authorization') || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  return verifyRawToken(env, token);
 }
 
 function clientIp(request) {
@@ -448,6 +453,134 @@ async function handleRecipe(request, env, origin) {
   return json({ recipe }, 200, origin);
 }
 
+function romeTodayKey() {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Rome' }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function parseHealthNum(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') return Number.isFinite(raw) && raw >= 0 ? raw : null;
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[\u00A0\u202F\u2009\u2007]/g, ' ').trim();
+  if (!cleaned || /^[-−]/.test(cleaned)) return null;
+  const match = cleaned.match(/^([+]?\d[\d., ]*?)(?:\s*[a-zA-ZàèéìòùÀÈÉÌÒÙ%°/]+(?:\s*[a-zA-Z]+)*)?$/);
+  if (!match) return null;
+  const numToken = match[1].replace(/^\+/, '').replace(/\s+/g, '');
+  if (!numToken || !/\d/.test(numToken)) return null;
+
+  let normalized = numToken;
+  const hasDot = numToken.includes('.');
+  const hasComma = numToken.includes(',');
+  if (hasDot && hasComma) {
+    normalized =
+      numToken.lastIndexOf(',') > numToken.lastIndexOf('.')
+        ? numToken.replace(/\./g, '').replace(',', '.')
+        : numToken.replace(/,/g, '');
+  } else if (hasComma) {
+    const parts = numToken.split(',');
+    if (parts.length > 2) {
+      if (!parts.slice(1).every((p) => p.length === 3)) return null;
+      normalized = parts.join('');
+    } else {
+      normalized = numToken.replace(',', '.');
+    }
+  } else if (hasDot) {
+    const parts = numToken.split('.');
+    if (parts.length > 2) {
+      if (!parts.slice(1).every((p) => p.length === 3)) return null;
+      normalized = parts.join('');
+    } else {
+      const [intPart, fracPart] = parts;
+      normalized = /^[1-9]\d{0,2}$/.test(intPart) && fracPart.length === 3 ? `${intPart}${fracPart}` : numToken;
+    }
+  }
+
+  const parsed = Number(normalized);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+async function handleSaveSteps(request, url, env, origin) {
+  let body = {};
+  if (request.method === 'POST') {
+    try {
+      body = await request.json();
+    } catch {
+      body = {};
+    }
+  }
+
+  const queryToken = url.searchParams.get('t') || url.searchParams.get('token') || body.token || '';
+  const deviceId = (await verifyToken(env, request)) || (await verifyRawToken(env, queryToken));
+  if (!deviceId) return json({ error: 'locked' }, 401, origin);
+
+  const hasStepsParam = url.searchParams.has('steps') || Object.prototype.hasOwnProperty.call(body, 'steps');
+  if (!hasStepsParam) return json({ error: 'missing_steps' }, 400, origin);
+
+  const rawSteps = url.searchParams.has('steps') ? url.searchParams.get('steps') : body.steps;
+  // When iOS Shortcuts "Calcola statistiche -> Somma" runs with 0 samples early in the morning, it outputs ""
+  const parsedSteps = typeof rawSteps === 'string' && rawSteps.trim() === '' ? 0 : parseHealthNum(rawSteps);
+  if (parsedSteps === null) return json({ error: 'invalid_steps' }, 400, origin);
+
+  const rawKm = url.searchParams.has('km') ? url.searchParams.get('km') : body.km;
+  const rawKcal = url.searchParams.has('kcal') ? url.searchParams.get('kcal') : body.kcal;
+  const rawDate = String(url.searchParams.get('date') || body.date || '').trim();
+
+  const parsedKm = rawKm !== undefined && rawKm !== null ? parseHealthNum(rawKm) : null;
+  const parsedKcal = rawKcal !== undefined && rawKcal !== null ? parseHealthNum(rawKcal) : null;
+
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : romeTodayKey();
+  const steps = Math.min(200000, Math.round(parsedSteps));
+  const km = parsedKm !== null ? Math.min(300, Math.round(parsedKm * 100) / 100) : null;
+  const kcal = parsedKcal !== null ? Math.min(15000, Math.round(parsedKcal)) : null;
+  const updatedAt = Date.now();
+
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO steps_sync (device, day, steps, km, kcal, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+       ON CONFLICT(device) DO UPDATE SET
+         day = excluded.day,
+         steps = excluded.steps,
+         km = excluded.km,
+         kcal = excluded.kcal,
+         updated_at = excluded.updated_at`
+    ).bind(deviceId, day, steps, km, kcal, updatedAt),
+    env.DB.prepare('UPDATE devices SET last_seen = ?1 WHERE id = ?2').bind(updatedAt, deviceId),
+  ]);
+
+  return json({ ok: true, date: day, steps, km, kcal, updatedAt }, 200, origin);
+}
+
+async function handleLatestSteps(request, env, origin) {
+  const deviceId = await verifyToken(env, request);
+  if (!deviceId) return json({ error: 'locked' }, 401, origin);
+
+  const row = await env.DB.prepare(
+    'SELECT day, steps, km, kcal, updated_at FROM steps_sync WHERE device = ?1'
+  )
+    .bind(deviceId)
+    .first();
+
+  if (!row) return json({ sync: null }, 200, origin);
+  return json(
+    {
+      sync: {
+        date: row.day,
+        steps: Number(row.steps) || 0,
+        km: row.km !== null && row.km !== undefined ? Number(row.km) : undefined,
+        activeKcal: row.kcal !== null && row.kcal !== undefined ? Number(row.kcal) : undefined,
+        updatedAt: Number(row.updated_at) || 0,
+      },
+    },
+    200,
+    origin
+  );
+}
+
 export default {
   async fetch(request, env) {
     const origin = request.headers.get('Origin') || '';
@@ -467,6 +600,12 @@ export default {
       if (url.pathname === '/recipe' && request.method === 'POST') {
         return await handleRecipe(request, env, origin);
       }
+      if (url.pathname === '/steps' && (request.method === 'GET' || request.method === 'POST')) {
+        return await handleSaveSteps(request, url, env, origin);
+      }
+      if (url.pathname === '/steps/latest' && request.method === 'GET') {
+        return await handleLatestSteps(request, env, origin);
+      }
       if (url.pathname === '/session' && request.method === 'GET') {
         const deviceId = await verifyToken(env, request);
         return deviceId ? json({ ok: true }, 200, origin) : json({ error: 'locked' }, 401, origin);
@@ -477,3 +616,4 @@ export default {
     }
   },
 };
+

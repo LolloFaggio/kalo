@@ -46,9 +46,13 @@ import {
 } from '../lib/storage';
 import {
   ACCESS_STORAGE_KEY,
+  buildDirectStepsSyncUrl,
+  KALO_API_BASE,
   loadAccessToken,
+  loadLastCloudStepsTs,
   mapAiItems,
   saveAccessToken,
+  saveLastCloudStepsTs,
 } from '../lib/kaloCloud';
 import type { LoggedFoodEntry, UserProfile } from '../types/kalo';
 
@@ -658,4 +662,17 @@ describe('8. Cosa ho in casa (dispensa e ricette su misura)', () => {
     expect(data.customRecipes[0].mealTypes).toEqual(['cena']);
     expect(createDefaultStoreData().pantry).toEqual({ items: [], staples: true });
   });
+
+  it('builds a clean personal Shortcuts steps sync URL and tracks sync timestamps', () => {
+    const url = buildDirectStepsSyncUrl('dev-12345678.1700000000000.sig_abc');
+    expect(url).toBe(
+      `${KALO_API_BASE}/steps?t=dev-12345678.1700000000000.sig_abc&steps=PASSI`
+    );
+
+    window.localStorage.clear();
+    expect(loadLastCloudStepsTs()).toBe(0);
+    saveLastCloudStepsTs(1798719000123);
+    expect(loadLastCloudStepsTs()).toBe(1798719000123);
+  });
 });
+

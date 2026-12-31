@@ -38,7 +38,14 @@ import {
   purgeLegacyStorage,
   saveRealStoreData,
 } from './lib/storage';
-import { loadAccessToken, saveAccessToken } from './lib/kaloCloud';
+import {
+  AccessRevokedError,
+  fetchLatestSyncedSteps,
+  loadAccessToken,
+  loadLastCloudStepsTs,
+  saveAccessToken,
+  saveLastCloudStepsTs,
+} from './lib/kaloCloud';
 import { LockScreen } from './components/LockScreen';
 import { OnboardingModal } from './components/OnboardingModal';
 import { AddFoodSheet, MEAL_LABELS } from './components/AddFoodSheet';
@@ -215,6 +222,76 @@ export function App() {
     // Run once on startup
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Pull steps sent in background by iOS Comandi Rapidi ("Ottieni contenuti dell'URL")
+  useEffect(() => {
+    if (!accessToken) return;
+    let cancelled = false;
+
+    const checkCloudSteps = async () => {
+      try {
+        const sync = await fetchLatestSyncedSteps(accessToken);
+        if (cancelled || !sync || sync.updatedAt <= loadLastCloudStepsTs()) return;
+        saveLastCloudStepsTs(sync.updatedAt);
+
+        const newRecord: StepRecord = {
+          steps: sync.steps,
+          km: sync.km,
+          activeKcal: sync.activeKcal,
+          source: 'health',
+          syncedAt: new Date(sync.updatedAt).toISOString(),
+        };
+        const resolved = resolveStepMetrics(newRecord, store.profile);
+
+        updateStore((prev) => {
+          const existingDay = prev.days[sync.date] ?? {
+            date: sync.date,
+            entries: [],
+            waterGlasses: 0,
+          };
+          return {
+            ...prev,
+            days: {
+              ...prev.days,
+              [sync.date]: {
+                ...existingDay,
+                stepRecord: newRecord,
+              },
+            },
+          };
+        });
+
+        showToast(
+          `Sincronizzato da Apple Salute: ${formatItalianInt(
+            resolved.steps
+          )} passi (+${resolved.activeKcal} kcal)`,
+          { tone: 'sage' }
+        );
+      } catch (err) {
+        if (err instanceof AccessRevokedError && !cancelled) {
+          saveAccessToken('');
+          setAccessToken('');
+        }
+      }
+    };
+
+    void checkCloudSteps();
+
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void checkCloudSteps();
+      }
+    };
+    const onFocus = () => void checkCloudSteps();
+
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [accessToken, showToast, store.profile, updateStore]);
 
   const ensureDay = (
     days: Record<string, DayLog>,
@@ -809,6 +886,7 @@ export function App() {
 
         <HealthSyncGuideSheet
           isOpen={healthGuideOpen}
+          accessToken={accessToken}
           onClose={() => setHealthGuideOpen(false)}
           onTestSync={() => {
             applyHealthSyncQuery(

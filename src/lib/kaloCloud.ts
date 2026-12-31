@@ -358,3 +358,76 @@ export async function generatePantryRecipe(
     createdAt: new Date().toISOString(),
   };
 }
+
+export const CLOUD_STEPS_TS_KEY = 'kalo_steps_cloud_ts_v1';
+
+export interface CloudStepsSyncPayload {
+  date: string;
+  steps: number;
+  km?: number;
+  activeKcal?: number;
+  updatedAt: number;
+}
+
+export function loadLastCloudStepsTs(): number {
+  try {
+    const raw = window.localStorage.getItem(CLOUD_STEPS_TS_KEY);
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function saveLastCloudStepsTs(ts: number): void {
+  try {
+    window.localStorage.setItem(CLOUD_STEPS_TS_KEY, String(ts));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/**
+ * Builds the personal background-sync URL for iOS Comandi Rapidi ("Ottieni contenuti dell'URL").
+ * Works directly with the full-screen Home Screen Web App without opening Safari tabs.
+ */
+export function buildDirectStepsSyncUrl(token: string): string {
+  return `${KALO_API_BASE}/steps?t=${encodeURIComponent(token)}&steps=PASSI`;
+}
+
+export async function fetchLatestSyncedSteps(
+  token: string
+): Promise<CloudStepsSyncPayload | null> {
+  if (!token) return null;
+  let res: Response;
+  try {
+    res = await fetch(`${KALO_API_BASE}/steps/latest`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  } catch {
+    return null;
+  }
+
+  if (res.status === 401) throw new AccessRevokedError();
+  if (!res.ok) return null;
+
+  try {
+    const body = (await res.json()) as { sync?: Record<string, unknown> | null };
+    const s = body?.sync;
+    if (!s || typeof s.date !== 'string' || typeof s.steps !== 'number') return null;
+    return {
+      date: s.date,
+      steps: Math.max(0, Math.round(s.steps)),
+      km: typeof s.km === 'number' && Number.isFinite(s.km) ? s.km : undefined,
+      activeKcal:
+        typeof s.activeKcal === 'number' && Number.isFinite(s.activeKcal)
+          ? Math.round(s.activeKcal)
+          : undefined,
+      updatedAt: typeof s.updatedAt === 'number' ? s.updatedAt : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+

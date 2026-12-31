@@ -11,6 +11,7 @@ import {
 import type { StepRecord, UserProfile } from '../types/kalo';
 import { estimateStepMetrics } from '../lib/calorieEngine';
 import { formatItalianDecimal, formatItalianInt } from '../lib/dateUtils';
+import { buildDirectStepsSyncUrl } from '../lib/kaloCloud';
 
 export function QuickStepsSheet({
   isOpen,
@@ -168,10 +169,12 @@ export function QuickStepsSheet({
 
 export function HealthSyncGuideSheet({
   isOpen,
+  accessToken,
   onClose,
   onTestSync,
 }: {
   isOpen: boolean;
+  accessToken?: string;
   onClose: () => void;
   onTestSync: () => void;
 }) {
@@ -183,9 +186,15 @@ export function HealthSyncGuideSheet({
   const baseAppUrl =
     typeof window !== 'undefined'
       ? `${window.location.origin}${window.location.pathname}`
-      : 'https://tuo-utente.github.io/kalo/';
+      : 'https://lollofaggio.github.io/kalo/';
 
-  const shortcutTemplateUrl = `${baseAppUrl}?steps=PASSI&km=KM&kcal=KCAL`;
+  const shortcutTemplateUrl = accessToken
+    ? buildDirectStepsSyncUrl(accessToken)
+    : `${baseAppUrl}?steps=PASSI`;
+
+  const displayUrl = accessToken
+    ? `${shortcutTemplateUrl.split('?')[0]}?t=•••&steps=PASSI`
+    : shortcutTemplateUrl;
 
   const handleCopyUrl = async () => {
     try {
@@ -257,40 +266,41 @@ export function HealthSyncGuideSheet({
           {platform === 'iphone' ? (
             <div className="space-y-3">
               <p className="text-xs text-muted leading-relaxed">
-                Poiché i browser non accedono direttamente ad Apple Salute senza
-                app nativa, puoi creare un’<strong>Icona-Ponte</strong> con{' '}
-                <em>Comandi Rapidi</em> che apre Kalo già aggiornato con i tuoi
-                passi reali di oggi:
+                Con <strong>Comandi Rapidi</strong> l’iPhone legge i passi da{' '}
+                <strong>Salute</strong> e li invia direttamente a Kalo in
+                background (anche se usi Kalo come app sulla schermata Home,
+                senza aprire Safari):
               </p>
 
               <ol className="space-y-2.5 text-xs text-ink">
                 <li className="rounded-2xl bg-subtle/70 border border-line p-3">
-                  <strong>1.</strong> Apri l’app <strong>Comandi Rapidi</strong>{' '}
-                  su iPhone e tocca <strong>+</strong> in alto a destra.
+                  <strong>1.</strong> Tocca <strong>Copia URL</strong> qui sotto,
+                  poi apri l’app <strong>Comandi Rapidi</strong> e tocca{' '}
+                  <strong>+</strong> in alto a destra.
                 </li>
                 <li className="rounded-2xl bg-subtle/70 border border-line p-3">
-                  <strong>2.</strong> Aggiungi l’azione{' '}
-                  <strong>“Trova campioni Salute”</strong> → Tipo:{' '}
-                  <em>Passi</em>, Data inizio: <em>è oggi</em>, Raggruppa per:{' '}
-                  <em>Giorno</em> (puoi ripetere anche per{' '}
-                  <em>Energia attiva</em>).
+                  <strong>2.</strong> Cerca e aggiungi{' '}
+                  <strong>“Trova campioni di dati sanitari”</strong> → Tipo:{' '}
+                  <em>Passi</em>, poi tocca <em>Aggiungi filtro</em> →{' '}
+                  <em>Data di inizio</em> → <em>è oggi</em>.
                 </li>
                 <li className="rounded-2xl bg-subtle/70 border border-line p-3">
-                  <strong>3.</strong> Aggiungi <strong>“Calcola statistica”</strong>{' '}
-                  → <em>Somma</em> dei Passi trovati.
+                  <strong>3.</strong> Cerca e aggiungi{' '}
+                  <strong>“Calcola statistiche”</strong> → assicurati che
+                  calcoli la <em>Somma</em> di <em>Campioni di dati sanitari</em>.
                 </li>
                 <li className="rounded-2xl bg-subtle/70 border border-line p-3">
-                  <strong>4.</strong> Aggiungi l’azione{' '}
-                  <strong>“Apri gli URL”</strong>, incolla l’URL qui sotto e
-                  sostituisci <code>PASSI</code> con la variabile{' '}
-                  <em>Somma</em> (Kalo legge perfettamente punti e virgole
-                  italiane!).
+                  <strong>4.</strong> Cerca e aggiungi{' '}
+                  <strong>“Ottieni contenuti dell’URL”</strong>, incolla l’URL
+                  copiato, cancella la parola <code>PASSI</code> in fondo e
+                  inserisci la variabile <em>Somma</em> sopra la tastiera.
                 </li>
                 <li className="rounded-2xl bg-subtle/70 border border-line p-3">
-                  <strong>5.</strong> Rinomina il comando in{' '}
-                  <strong>“Kalo”</strong> → Condividi →{' '}
-                  <strong>“Aggiungi alla schermata Home”</strong> (oppure
-                  attivalo in <em>Automazione → Quando apro Safari/sera</em>).
+                  <strong>5.</strong> Per farlo partire da solo: scheda{' '}
+                  <strong>Automazione</strong> → <strong>+</strong> →{' '}
+                  <em>Ora del giorno</em> (es. 13:30 e 20:30,{' '}
+                  <em>Esegui immediatamente</em>) oppure aggiungi in fondo{' '}
+                  <strong>“Apri l’app” → Kalo</strong>.
                 </li>
               </ol>
             </div>
@@ -298,7 +308,7 @@ export function HealthSyncGuideSheet({
             <div className="space-y-3">
               <p className="text-xs text-muted leading-relaxed">
                 Su Android puoi installare Kalo come vera app sulla Home e
-                aggiornare i passi in un secondo o automatizzarli via URL:
+                aggiornare i passi in un secondo o automatizzarli in background:
               </p>
               <ol className="space-y-2.5 text-xs text-ink">
                 <li className="rounded-2xl bg-subtle/70 border border-line p-3">
@@ -315,9 +325,9 @@ export function HealthSyncGuideSheet({
                   Google Fit / Samsung Health.
                 </li>
                 <li className="rounded-2xl bg-subtle/70 border border-line p-3">
-                  <strong>3. Automazione URL (MacroDroid / Tasker):</strong> fai
-                  aprire a fine pomeriggio l’URL di collegamento qui sotto con
-                  la variabile passi del sensore Android.
+                  <strong>3. Automazione (MacroDroid / Tasker):</strong> fai
+                  chiamare in HTTP GET l’URL personale qui sotto sostituendo{' '}
+                  <code>PASSI</code> con la variabile passi del telefono.
                 </li>
               </ol>
             </div>
@@ -327,10 +337,10 @@ export function HealthSyncGuideSheet({
           <div className="rounded-2xl bg-subtle border border-line p-3.5 space-y-3">
             <div>
               <div className="text-[11px] font-semibold uppercase tracking-wider text-muted mb-1">
-                URL di collegamento Kalo
+                URL personale di questo telefono
               </div>
               <div className="rounded-xl bg-card border border-line px-3 py-2 text-xs font-mono text-ink break-all">
-                {shortcutTemplateUrl}
+                {displayUrl}
               </div>
             </div>
 
